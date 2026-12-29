@@ -3,49 +3,91 @@ import AppKit
 import CoreGraphics
 import Foundation
 
-/// Generates `Resources/AppIcon.icns` for Superfluid Menu Bar using CoreGraphics + iconutil.
+/// Generates `Resources/AppIcon.icns` directly from the vector tiles in `Resources/SuperfluidWave.svg`.
 let scriptURL = URL(fileURLWithPath: CommandLine.arguments[0]).standardizedFileURL
 let rootURL = scriptURL.deletingLastPathComponent().deletingLastPathComponent()
 let resourcesURL = rootURL.appendingPathComponent("Resources", isDirectory: true)
+let svgURL = resourcesURL.appendingPathComponent("SuperfluidWave.svg")
 let iconsetURL = FileManager.default.temporaryDirectory
     .appendingPathComponent("SuperfluidAppIcon-\(UUID().uuidString).iconset", isDirectory: true)
 let outputICNS = resourcesURL.appendingPathComponent("AppIcon.icns")
+
+struct SVGRectTile {
+    let x: CGFloat
+    let y: CGFloat
+    let w: CGFloat
+    let h: CGFloat
+    let r: CGFloat
+}
+
+final class WaveSVGParser: NSObject, XMLParserDelegate {
+    var viewBoxWidth: CGFloat = 2643
+    var viewBoxHeight: CGFloat = 1510
+    var tiles: [SVGRectTile] = []
+
+    func parser(_ parser: XMLParser, didStartElement elementName: String,
+                namespaceURI: String?, qualifiedName qName: String?,
+                attributes attributeDict: [String: String] = [:]) {
+        if elementName == "svg", let vb = attributeDict["viewBox"] {
+            let nums = vb.split(whereSeparator: { $0 == " " || $0 == "," }).compactMap { Double($0) }
+            if nums.count == 4 {
+                viewBoxWidth = CGFloat(nums[2])
+                viewBoxHeight = CGFloat(nums[3])
+            }
+        } else if elementName == "rect" {
+            let x = CGFloat(Double(attributeDict["x"] ?? "0") ?? 0)
+            let y = CGFloat(Double(attributeDict["y"] ?? "0") ?? 0)
+            let w = CGFloat(Double(attributeDict["width"] ?? "0") ?? 0)
+            let h = CGFloat(Double(attributeDict["height"] ?? "0") ?? 0)
+            let r = CGFloat(Double(attributeDict["rx"] ?? attributeDict["ry"] ?? "0") ?? 0)
+            if w > 0, h > 0 {
+                tiles.append(SVGRectTile(x: x, y: y, w: w, h: h, r: r))
+            }
+        }
+    }
+}
+
+let svgData = try Data(contentsOf: svgURL)
+let svgParser = WaveSVGParser()
+let xml = XMLParser(data: svgData)
+xml.delegate = svgParser
+guard xml.parse(), !svgParser.tiles.isEmpty else {
+    fputs("Failed to parse vector wave tiles from \(svgURL.path)\n", stderr)
+    exit(1)
+}
 
 try FileManager.default.createDirectory(at: resourcesURL, withIntermediateDirectories: true)
 try FileManager.default.createDirectory(at: iconsetURL, withIntermediateDirectories: true)
 defer { try? FileManager.default.removeItem(at: iconsetURL) }
 
 func renderIcon(size: Int) -> Data? {
-    let width = size
-    let height = size
+    let s = CGFloat(size)
     let colorSpace = CGColorSpaceCreateDeviceRGB()
     guard let ctx = CGContext(
         data: nil,
-        width: width,
-        height: height,
+        width: size,
+        height: size,
         bitsPerComponent: 8,
         bytesPerRow: 0,
         space: colorSpace,
         bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
     ) else { return nil }
 
-    let s = CGFloat(size)
     let rect = CGRect(x: 0, y: 0, width: s, height: s)
     let inset = s * 0.06
     let cardRect = rect.insetBy(dx: inset, dy: inset)
-    let radius = s * 0.22
+    let radius = s * 0.225
 
-    // Rounded squircle clipping path
     let cardPath = CGPath(roundedRect: cardRect, cornerWidth: radius, cornerHeight: radius, transform: nil)
     ctx.saveGState()
     ctx.addPath(cardPath)
     ctx.clip()
 
-    // Deep obsidian-to-indigo background gradient
+    // Deep midnight navy gradient matching the official Superfluid wave backdrop (#041322 -> #091E32)
     let bgColors = [
-        CGColor(red: 0.05, green: 0.08, blue: 0.16, alpha: 1.0),
-        CGColor(red: 0.09, green: 0.16, blue: 0.30, alpha: 1.0),
-        CGColor(red: 0.04, green: 0.19, blue: 0.27, alpha: 1.0)
+        CGColor(red: 0.031, green: 0.098, blue: 0.169, alpha: 1.0),
+        CGColor(red: 0.020, green: 0.075, blue: 0.133, alpha: 1.0),
+        CGColor(red: 0.043, green: 0.129, blue: 0.212, alpha: 1.0)
     ] as CFArray
     if let bgGradient = CGGradient(colorsSpace: colorSpace, colors: bgColors, locations: [0.0, 0.55, 1.0]) {
         ctx.drawLinearGradient(
@@ -56,61 +98,32 @@ func renderIcon(size: Int) -> Data? {
         )
     }
 
-    // Soft radial cyan glow behind the wave
-    let glowColors = [
-        CGColor(red: 0.15, green: 0.85, blue: 0.95, alpha: 0.34),
-        CGColor(red: 0.15, green: 0.85, blue: 0.95, alpha: 0.0)
-    ] as CFArray
-    if let glow = CGGradient(colorsSpace: colorSpace, colors: glowColors, locations: [0.0, 1.0]) {
-        ctx.drawRadialGradient(
-            glow,
-            startCenter: CGPoint(x: s * 0.5, y: s * 0.52),
-            startRadius: 0,
-            endCenter: CGPoint(x: s * 0.5, y: s * 0.52),
-            endRadius: s * 0.42,
-            options: []
-        )
+    // Draw the 42 vector rounded-rectangle wave tiles (flipping SVG Y-down into CoreGraphics Y-up)
+    let targetW = cardRect.width * 0.76
+    let scale = targetW / svgParser.viewBoxWidth
+    let drawW = svgParser.viewBoxWidth * scale
+    let drawH = svgParser.viewBoxHeight * scale
+    let originX = cardRect.midX - drawW * 0.5
+    let topY = cardRect.midY + drawH * 0.50
+
+    ctx.setFillColor(CGColor(red: 0.985, green: 0.992, blue: 1.0, alpha: 1.0))
+    for t in svgParser.tiles {
+        let rx = originX + t.x * scale
+        let ry = topY - (t.y + t.h) * scale
+        let rw = t.w * scale
+        let rh = t.h * scale
+        let cr = min(t.r * scale, min(rw, rh) * 0.5)
+        ctx.addPath(CGPath(roundedRect: CGRect(x: rx, y: ry, width: rw, height: rh),
+                           cornerWidth: cr, cornerHeight: cr, transform: nil))
     }
+    ctx.fillPath()
 
-    // Draw triple luminous superfluid flow ribbons
-    let ribbons: [(offsetY: CGFloat, alpha: CGFloat, lineWidth: CGFloat, color: CGColor)] = [
-        (-s * 0.11, 0.55, s * 0.032, CGColor(red: 0.38, green: 0.72, blue: 1.0, alpha: 0.65)),
-        (0, 1.0, s * 0.052, CGColor(red: 0.28, green: 0.96, blue: 0.96, alpha: 1.0)),
-        (s * 0.11, 0.65, s * 0.032, CGColor(red: 0.55, green: 0.96, blue: 0.74, alpha: 0.75))
-    ]
-
-    for ribbon in ribbons {
-        let wave = CGMutablePath()
-        let startX = s * 0.16
-        let endX = s * 0.84
-        let midY = s * 0.50 + ribbon.offsetY
-        let amp = s * 0.14
-
-        wave.move(to: CGPoint(x: startX, y: midY))
-        wave.addCurve(
-            to: CGPoint(x: s * 0.50, y: midY),
-            control1: CGPoint(x: s * 0.28, y: midY + amp),
-            control2: CGPoint(x: s * 0.38, y: midY - amp)
-        )
-        wave.addCurve(
-            to: CGPoint(x: endX, y: midY),
-            control1: CGPoint(x: s * 0.62, y: midY + amp),
-            control2: CGPoint(x: s * 0.72, y: midY - amp)
-        )
-
-        ctx.setStrokeColor(ribbon.color)
-        ctx.setLineWidth(ribbon.lineWidth)
-        ctx.setLineCap(.round)
-        ctx.setLineJoin(.round)
-        ctx.addPath(wave)
-        ctx.strokePath()
-    }
-
-    // Subtle glass rim highlight
     ctx.restoreGState()
+
+    // Subtle tactile top-left specular rim highlight
     ctx.addPath(cardPath)
-    ctx.setStrokeColor(CGColor(red: 0.55, green: 0.92, blue: 1.0, alpha: 0.28))
-    ctx.setLineWidth(max(1.0, s * 0.012))
+    ctx.setStrokeColor(CGColor(red: 0.72, green: 0.86, blue: 1.0, alpha: 0.18))
+    ctx.setLineWidth(max(1.0, s * 0.011))
     ctx.strokePath()
 
     guard let cgImage = ctx.makeImage() else { return nil }
@@ -148,4 +161,4 @@ if task.terminationStatus != 0 {
     fputs("iconutil failed with status \(task.terminationStatus)\n", stderr)
     exit(task.terminationStatus)
 }
-print("Generated \(outputICNS.path)")
+print("Generated \(outputICNS.path) from \(svgParser.tiles.count) SVG tiles")

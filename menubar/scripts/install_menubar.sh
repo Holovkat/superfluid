@@ -29,6 +29,9 @@ mkdir -p "$app_dir/Contents/MacOS" "$app_dir/Contents/Resources"
 cp "$build_dir/SuperfluidMenuBar" "$app_dir/Contents/MacOS/SuperfluidMenuBar"
 cp "$root_dir/Resources/Info.plist" "$app_dir/Contents/Info.plist"
 cp "$root_dir/Resources/AppIcon.icns" "$app_dir/Contents/Resources/AppIcon.icns"
+if [[ -f "$root_dir/Resources/SuperfluidWave.svg" ]]; then
+  cp "$root_dir/Resources/SuperfluidWave.svg" "$app_dir/Contents/Resources/SuperfluidWave.svg"
+fi
 chmod +x "$app_dir/Contents/MacOS/SuperfluidMenuBar"
 
 /usr/bin/codesign --force --deep --sign - --identifier "$bundle_id" "$app_dir"

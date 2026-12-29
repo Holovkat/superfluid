@@ -22,27 +22,25 @@ struct MenuBarStatusLabel: View {
 
     var body: some View {
         HStack(spacing: 3) {
-            Image(systemName: symbolName)
-                .symbolRenderingMode(.hierarchical)
-            if case .pulling(let progress) = state, let pct = progress.percent {
+            Image(nsImage: SuperfluidWaveLogo.menuBarTemplateImage(pointWidth: 22, pointHeight: 13.5, alpha: waveAlpha))
+            if case .failed = state {
+                Image(systemName: "exclamationmark.circle.fill")
+                    .font(.system(size: 9, weight: .bold))
+            } else if case .pulling(let progress) = state, let pct = progress.percent {
                 Text(String(format: "%.0f%%", pct))
                     .font(.system(size: 10, weight: .medium, design: .monospaced))
             }
         }
     }
 
-    private var symbolName: String {
+    private var waveAlpha: CGFloat {
         switch state {
-        case .running:
-            return "waveform.path.ecg"
-        case .pulling:
-            return "arrow.down.circle"
-        case .starting, .draining:
-            return "aqi.medium"
+        case .running, .pulling, .starting, .draining:
+            return 1.0
         case .failed:
-            return "exclamationmark.triangle"
+            return 0.85
         case .stopped:
-            return "waveform.path.ecg"
+            return 0.58
         }
     }
 }

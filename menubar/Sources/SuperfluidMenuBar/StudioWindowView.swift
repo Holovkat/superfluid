@@ -32,19 +32,15 @@ struct StudioWindowView: View {
 
     private var leftIconRail: some View {
         VStack(spacing: 12) {
-            // Top Obsidian Squircle Badge
+            // Top Superfluid Wave Mark (background-free: charcoal-black in Light mode, crisp light-white in Dark mode)
             Button {
                 controller.selectedStudioTab = .overview
             } label: {
-                Image(systemName: "waveform.path.ecg")
-                    .font(.system(size: 16, weight: .semibold))
-                    .foregroundStyle(palette.obsidianFg)
+                SuperfluidWaveShape()
+                    .fill(palette.ink)
+                    .frame(width: 28, height: 16)
                     .frame(width: 40, height: 40)
-                    .background(
-                        RoundedRectangle(cornerRadius: 13, style: .continuous)
-                            .fill(palette.obsidianGradient)
-                            .shadow(color: palette.outerShadow, radius: 8, x: 0, y: 4)
-                    )
+                    .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
             .help("Superfluid Studio Overview")
@@ -149,12 +145,12 @@ struct StudioWindowView: View {
 
             Spacer(minLength: 8)
 
-            // Recessed Quick-Pull / Filter Well
-            HStack(spacing: 7) {
+            // Recessed Quick-Pull / Search Well (expanded cleanly in place of redundant theme switcher)
+            HStack(spacing: 8) {
                 Image(systemName: "magnifyingglass")
                     .font(.system(size: 11.5))
                     .foregroundStyle(palette.inkMuted)
-                TextField("Pull HF org/model[:tag] or press ↵…", text: $quickPullInput)
+                TextField("Search or pull HF org/model[:tag] and press ↵…", text: $quickPullInput)
                     .textFieldStyle(.plain)
                     .font(.system(size: 12))
                     .foregroundStyle(palette.ink)
@@ -166,6 +162,16 @@ struct StudioWindowView: View {
                     }
                 if !quickPullInput.isEmpty {
                     Button {
+                        quickPullInput = ""
+                    } label: {
+                        Image(systemName: "xmark.circle.fill")
+                            .font(.system(size: 11.5))
+                            .foregroundStyle(palette.inkMuted)
+                    }
+                    .buttonStyle(.plain)
+                    .help("Clear")
+
+                    Button {
                         let trimmed = quickPullInput.trimmingCharacters(in: .whitespacesAndNewlines)
                         guard !trimmed.isEmpty else { return }
                         controller.selectModel(trimmed, runtimeOverride: .auto, autoStartOrRestart: true)
@@ -175,23 +181,13 @@ struct StudioWindowView: View {
                             .foregroundStyle(palette.coral)
                     }
                     .buttonStyle(.plain)
+                    .help("Pull & Serve")
                 }
             }
-            .padding(.horizontal, 12)
-            .frame(width: 240, height: 34)
+            .padding(.horizontal, 14)
+            .frame(minWidth: 300, idealWidth: 390, maxWidth: 440)
+            .frame(height: 34)
             .tactileWellPill(palette)
-
-            // Recessed 3-Way Light / Dark / Auto Segmented Control
-            TactileSegmentedControl(
-                options: AppearanceMode.allCases,
-                selection: Binding(
-                    get: { controller.appearanceMode },
-                    set: { controller.setAppearanceMode($0) }
-                ),
-                palette: palette,
-                horizontalPadding: 10,
-                verticalPadding: 5
-            ) { $0.displayName }
 
             // High-Contrast Primary Pill CTA
             TactileObsidianPillButton(
