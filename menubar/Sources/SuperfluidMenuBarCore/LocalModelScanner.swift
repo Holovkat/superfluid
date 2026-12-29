@@ -71,6 +71,12 @@ public enum LocalModelScanner {
             )
         }
         if ext == "gguf" {
+            // Skip secondary multi-part GGUF shards (`*-00002-of-00003.gguf`, etc.); llama.cpp loads from `00001`.
+            let lowerName = fileName.lowercased()
+            if let range = lowerName.range(of: #"-000\d\d-of-000\d\d\.gguf$"#, options: .regularExpression),
+               !lowerName[range].hasPrefix("-00001-of-") {
+                return nil
+            }
             let size = resolvedFileSizeBytes(url)
             let name = url.deletingPathExtension().lastPathComponent
             return LocalDiscoveredModel(

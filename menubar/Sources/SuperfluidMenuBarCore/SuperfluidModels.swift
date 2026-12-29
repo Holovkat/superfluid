@@ -108,7 +108,7 @@ public struct ServerConfig: Codable, Equatable, Sendable {
         maxBatch: Int = 1,
         maxContext: String = "auto",
         speculate: SpeculateOption = .off,
-        kvBits: KVBitsOption = .q8,
+        kvBits: KVBitsOption = .auto,
         runtime: RuntimeChoice = .auto,
         park: Bool = false,
         parkLossy: Bool = false,
@@ -151,23 +151,24 @@ public struct ServerConfig: Codable, Equatable, Sendable {
         case .codingAgent:
             maxBatch = 1
             speculate = .off
-            kvBits = .q8
+            kvBits = .auto
             pressureHigh = 85
         case .balanced:
             maxBatch = 4
             speculate = .auto
-            kvBits = .q8
+            kvBits = .auto
             pressureHigh = 85
         case .clusterBatch:
             maxBatch = 8
             speculate = .auto
-            kvBits = .q8
+            kvBits = .auto
             pressureHigh = 85
         }
     }
 
     /// Compares configs after normalizing whitespace and default values so
-    /// "Pending changes" accurately detects meaningful differences.
+    /// "Pending changes" accurately detects meaningful differences, and clears
+    /// stale incompatible runtime overrides (e.g. `llamacpp` stuck on a `.base` or BaseRT repo).
     public func normalized() -> ServerConfig {
         var copy = self
         copy.model = copy.model.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -179,6 +180,22 @@ public struct ServerConfig: Codable, Equatable, Sendable {
         copy.apiKeyFile = copy.apiKeyFile.trimmingCharacters(in: .whitespacesAndNewlines)
         copy.extraFlags = copy.extraFlags.trimmingCharacters(in: .whitespacesAndNewlines)
         if copy.parkLossy { copy.park = true }
+
+        if !copy.model.isEmpty && copy.runtime != .auto {
+            let lower = copy.model.lowercased()
+            // Heal definite format mismatches (e.g. `.base` or `basecompute/...` non-GGUF forced onto `llamacpp`),
+            // while preserving explicit `--runtime mlx` or `--runtime llamacpp` on generic Hugging Face repo IDs.
+            let definitelyBaseRT = lower.hasSuffix(".base")
+                || (lower.hasPrefix("basecompute/") && !lower.contains("gguf") && !lower.contains("mlx"))
+            let definitelyGGUF = lower.hasSuffix(".gguf") || lower.contains("gguf")
+            let definitelyMLX = lower.hasPrefix("mlx-community/") || lower.contains("mlx")
+
+            if (definitelyBaseRT && copy.runtime != .basert)
+                || (definitelyGGUF && copy.runtime != .llamacpp)
+                || (definitelyMLX && copy.runtime != .mlx) {
+                copy.runtime = .auto
+            }
+        }
         return copy
     }
 }
@@ -490,6 +507,7 @@ public struct DownloadedModel: Codable, Equatable, Sendable, Identifiable {
     public let size: Int64
     public let pulledAt: TimeInterval?
     public let exists: Bool
+    public let idGuessed: Bool
 
     enum CodingKeys: String, CodingKey {
         case id
@@ -499,6 +517,7 @@ public struct DownloadedModel: Codable, Equatable, Sendable, Identifiable {
         case size
         case pulledAt = "pulled_at"
         case exists
+        case idGuessed = "id_guessed"
     }
 
     public init(
@@ -508,7 +527,8 @@ public struct DownloadedModel: Codable, Equatable, Sendable, Identifiable {
         path: String,
         size: Int64,
         pulledAt: TimeInterval?,
-        exists: Bool
+        exists: Bool,
+        idGuessed: Bool = false
     ) {
         self.id = id
         self.servedName = servedName
@@ -517,6 +537,31 @@ public struct DownloadedModel: Codable, Equatable, Sendable, Identifiable {
         self.size = size
         self.pulledAt = pulledAt
         self.exists = exists
+        self.idGuessed = idGuessed
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        let decodedID = try container.decode(String.self, forKey: .id)
+        self.id = decodedID
+        self.servedName = try container.decodeIfPresent(String.self, forKey: .servedName)
+        let rawPath = try container.decodeIfPresent(String.self, forKey: .path)
+        self.path = rawPath ?? ""
+        let rawRuntime = try container.decodeIfPresent(String.self, forKey: .runtime)
+        if let rawRuntime, !rawRuntime.isEmpty {
+            self.runtime = rawRuntime
+        } else {
+            self.runtime = SuperfluidCLI.inferRuntime(for: decodedID, fileName: rawPath)
+        }
+        self.size = try container.decodeIfPresent(Int64.self, forKey: .size) ?? 0
+        self.pulledAt = try container.decodeIfPresent(TimeInterval.self, forKey: .pulledAt)
+        self.exists = try container.decodeIfPresent(Bool.self, forKey: .exists) ?? false
+        self.idGuessed = try container.decodeIfPresent(Bool.self, forKey: .idGuessed) ?? false
+    }
+
+    /// True when the model exists on disk with a concrete path (filters out 0-byte orphan `.lock` entries).
+    public var isUsableDownload: Bool {
+        exists && !path.isEmpty
     }
 
     public var displayName: String {
@@ -571,6 +616,20 @@ public struct CatalogEntry: Codable, Equatable, Sendable, Identifiable {
         self.speculator = speculator
         self.speculatorFor = speculatorFor
         self.downloaded = downloaded
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.modelID = try container.decode(String.self, forKey: .modelID)
+        self.hfRepo = try container.decodeIfPresent(String.self, forKey: .hfRepo)
+        self.file = try container.decodeIfPresent(String.self, forKey: .file)
+        self.arch = try container.decodeIfPresent(String.self, forKey: .arch)
+        self.quant = try container.decodeIfPresent(String.self, forKey: .quant)
+        self.size = try container.decodeIfPresent(Int64.self, forKey: .size) ?? 0
+        self.backend = try container.decodeIfPresent(String.self, forKey: .backend)
+        self.speculator = try container.decodeIfPresent(String.self, forKey: .speculator)
+        self.speculatorFor = try container.decodeIfPresent(String.self, forKey: .speculatorFor)
+        self.downloaded = try container.decodeIfPresent(Bool.self, forKey: .downloaded) ?? false
     }
 
     public var id: String {
@@ -1008,9 +1067,208 @@ public struct AppSettings: Codable, Equatable, Sendable {
     }
 }
 
+// MARK: - Hugging Face Hub Search Models
+
+public enum CatalogSourceMode: String, CaseIterable, Sendable, Identifiable {
+    case basertCatalog
+    case huggingFaceHub
+
+    public var id: String { rawValue }
+}
+
+public enum HFRuntimeFilter: String, CaseIterable, Sendable, Identifiable {
+    case all = "All (MLX & GGUF)"
+    case mlx = "MLX"
+    case gguf = "GGUF"
+
+    public var id: String { rawValue }
+}
+
+public struct HFHubModel: Codable, Equatable, Sendable, Identifiable {
+    public let id: String
+    public let downloads: Int
+    public let likes: Int
+    public let tags: [String]
+    public let pipelineTag: String?
+    public let libraryName: String?
+    public let isPrivate: Bool
+    public let isGated: Bool
+    public let lastModified: String?
+
+    enum CodingKeys: String, CodingKey {
+        case id
+        case modelId
+        case downloads
+        case likes
+        case tags
+        case pipelineTag = "pipeline_tag"
+        case libraryName = "library_name"
+        case isPrivate = "private"
+        case gated
+        case lastModified
+    }
+
+    public init(
+        id: String,
+        downloads: Int = 0,
+        likes: Int = 0,
+        tags: [String] = [],
+        pipelineTag: String? = nil,
+        libraryName: String? = nil,
+        isPrivate: Bool = false,
+        isGated: Bool = false,
+        lastModified: String? = nil
+    ) {
+        self.id = id
+        self.downloads = downloads
+        self.likes = likes
+        self.tags = tags
+        self.pipelineTag = pipelineTag
+        self.libraryName = libraryName
+        self.isPrivate = isPrivate
+        self.isGated = isGated
+        self.lastModified = lastModified
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        if let primary = try container.decodeIfPresent(String.self, forKey: .id), !primary.isEmpty {
+            self.id = primary
+        } else {
+            self.id = try container.decode(String.self, forKey: .modelId)
+        }
+        self.downloads = try container.decodeIfPresent(Int.self, forKey: .downloads) ?? 0
+        self.likes = try container.decodeIfPresent(Int.self, forKey: .likes) ?? 0
+        self.tags = try container.decodeIfPresent([String].self, forKey: .tags) ?? []
+        self.pipelineTag = try container.decodeIfPresent(String.self, forKey: .pipelineTag)
+        self.libraryName = try container.decodeIfPresent(String.self, forKey: .libraryName)
+        self.isPrivate = try container.decodeIfPresent(Bool.self, forKey: .isPrivate) ?? false
+        if let boolGated = try? container.decodeIfPresent(Bool.self, forKey: .gated) {
+            self.isGated = boolGated
+        } else if let strGated = try? container.decodeIfPresent(String.self, forKey: .gated) {
+            let lower = strGated.lowercased()
+            self.isGated = !lower.isEmpty && lower != "false" && lower != "none"
+        } else {
+            self.isGated = false
+        }
+        self.lastModified = try container.decodeIfPresent(String.self, forKey: .lastModified)
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(id, forKey: .id)
+        try container.encode(downloads, forKey: .downloads)
+        try container.encode(likes, forKey: .likes)
+        try container.encode(tags, forKey: .tags)
+        try container.encodeIfPresent(pipelineTag, forKey: .pipelineTag)
+        try container.encodeIfPresent(libraryName, forKey: .libraryName)
+        try container.encode(isPrivate, forKey: .isPrivate)
+        try container.encode(isGated, forKey: .gated)
+        try container.encodeIfPresent(lastModified, forKey: .lastModified)
+    }
+
+    public var inferredRuntime: RuntimeChoice {
+        let lowerID = id.lowercased()
+        let lowerLib = (libraryName ?? "").lowercased()
+        let lowerTags = Set(tags.map { $0.lowercased() })
+
+        if lowerTags.contains("gguf") || lowerLib == "gguf" || lowerID.contains("gguf") {
+            return .llamacpp
+        }
+        if lowerTags.contains("mlx") || lowerLib == "mlx" || lowerID.hasPrefix("mlx-community/") || lowerID.contains("mlx") {
+            return .mlx
+        }
+        if lowerID.hasPrefix("basecompute/") {
+            return .basert
+        }
+        return .auto
+    }
+
+    public var isGGUF: Bool {
+        inferredRuntime == .llamacpp
+    }
+
+    public var isSuperfluidCompatible: Bool {
+        switch inferredRuntime {
+        case .basert, .llamacpp, .mlx: true
+        case .auto: false
+        }
+    }
+
+    public var runtimeBadge: String {
+        switch inferredRuntime {
+        case .mlx: "mlx"
+        case .llamacpp: "llamacpp · gguf"
+        case .basert: "basert"
+        case .auto: "hub"
+        }
+    }
+}
+
+public struct HFGGUFVariant: Equatable, Sendable, Identifiable {
+    public let quantTag: String
+    public let primaryFile: String
+    public let totalBytes: Int64
+    public let shardCount: Int
+
+    public var id: String { quantTag }
+
+    public init(quantTag: String, primaryFile: String, totalBytes: Int64, shardCount: Int = 1) {
+        self.quantTag = quantTag
+        self.primaryFile = primaryFile
+        self.totalBytes = totalBytes
+        self.shardCount = shardCount
+    }
+
+    public var sizeGigabytes: Double {
+        Double(totalBytes) / 1_073_741_824.0
+    }
+
+    public var menuLabel: String {
+        if totalBytes > 0 {
+            let shardSuffix = shardCount > 1 ? " (\(shardCount) shards)" : ""
+            return "\(quantTag) · \(Formatters.byteSize(totalBytes))\(shardSuffix)"
+        }
+        return quantTag
+    }
+}
+
+public struct HFRepoDetail: Equatable, Sendable {
+    public let repoID: String
+    public let totalWeightBytes: Int64
+    public let ggufVariants: [HFGGUFVariant]
+    public let recommendedQuantTag: String?
+
+    public init(
+        repoID: String,
+        totalWeightBytes: Int64,
+        ggufVariants: [HFGGUFVariant],
+        recommendedQuantTag: String?
+    ) {
+        self.repoID = repoID
+        self.totalWeightBytes = totalWeightBytes
+        self.ggufVariants = ggufVariants
+        self.recommendedQuantTag = recommendedQuantTag
+    }
+
+    public var totalWeightGigabytes: Double {
+        Double(totalWeightBytes) / 1_073_741_824.0
+    }
+}
+
 // MARK: - Formatting Helpers
 
 public enum Formatters {
+    public static func compactCount(_ count: Int) -> String {
+        if count >= 1_000_000 {
+            return String(format: "%.1fM", Double(count) / 1_000_000.0)
+        }
+        if count >= 1_000 {
+            return String(format: "%.1fk", Double(count) / 1_000.0)
+        }
+        return "\(count)"
+    }
+
     public static func byteSize(_ bytes: Int64) -> String {
         guard bytes > 0 else { return "0 B" }
         let gb = Double(bytes) / 1_073_741_824.0

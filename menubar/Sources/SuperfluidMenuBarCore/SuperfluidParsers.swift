@@ -52,7 +52,176 @@ public enum PrometheusParser {
 
 public enum ModelsCatalogParser {
     public static func parse(_ data: Data) throws -> ModelsCatalogResponse {
-        try JSONDecoder().decode(ModelsCatalogResponse.self, from: data)
+        let decoded = try JSONDecoder().decode(ModelsCatalogResponse.self, from: data)
+        // Filter out orphan `.lock` entries from aborted pulls where `exists` is false/null and `path` is empty,
+        // while preserving every valid downloaded model and the full catalog.
+        let validDownloads = decoded.downloaded.filter(\.isUsableDownload)
+        return ModelsCatalogResponse(
+            schema: decoded.schema,
+            downloaded: validDownloads,
+            catalog: decoded.catalog,
+            catalogUpdated: decoded.catalogUpdated,
+            catalogFetched: decoded.catalogFetched
+        )
+    }
+}
+
+// MARK: - Hugging Face Hub Parser
+
+public enum HuggingFaceHubParser {
+    private struct SiblingEntry: Decodable {
+        let rfilename: String
+        let size: Int64?
+        let lfs: LFSEntry?
+    }
+
+    private struct LFSEntry: Decodable {
+        let size: Int64?
+    }
+
+    private struct RepoDetailPayload: Decodable {
+        let id: String?
+        let siblings: [SiblingEntry]?
+    }
+
+    public static func parseSearchModels(_ data: Data) throws -> [HFHubModel] {
+        let decoded = try JSONDecoder().decode([HFHubModel].self, from: data)
+        return decoded.filter { !$0.isPrivate && $0.isSuperfluidCompatible }
+    }
+
+    public static func parseRepoDetail(_ data: Data, repoID: String) throws -> HFRepoDetail {
+        let payload = try JSONDecoder().decode(RepoDetailPayload.self, from: data)
+        let siblings = payload.siblings ?? []
+
+        var totalWeightBytes: Int64 = 0
+        struct GGUFAccumulator {
+            var quantTag: String
+            var primaryFile: String
+            var totalBytes: Int64
+            var shardCount: Int
+        }
+        var groupedGGUF: [String: GGUFAccumulator] = [:]
+
+        for sib in siblings {
+            let path = sib.rfilename
+            let lower = path.lowercased()
+            let fileBytes = sib.size ?? sib.lfs?.size ?? 0
+
+            if lower.hasSuffix(".safetensors") || lower.hasSuffix(".base") {
+                totalWeightBytes += fileBytes
+            }
+
+            guard lower.hasSuffix(".gguf") else { continue }
+            // Skip vision multimodal projector helper files (`mmproj`); llama.cpp pulls them automatically alongside the model.
+            if lower.contains("mmproj") || lower.contains("imatrix") { continue }
+
+            totalWeightBytes += fileBytes
+            let quant = extractGGUFQuantTag(from: path)
+            let isFirstShard = !isSecondaryGGUFShard(path)
+
+            if var existing = groupedGGUF[quant] {
+                existing.totalBytes += fileBytes
+                existing.shardCount += 1
+                if isFirstShard {
+                    existing.primaryFile = path
+                }
+                groupedGGUF[quant] = existing
+            } else {
+                groupedGGUF[quant] = GGUFAccumulator(
+                    quantTag: quant,
+                    primaryFile: path,
+                    totalBytes: fileBytes,
+                    shardCount: 1
+                )
+            }
+        }
+
+        let variants = groupedGGUF.values
+            .map {
+                HFGGUFVariant(
+                    quantTag: $0.quantTag,
+                    primaryFile: $0.primaryFile,
+                    totalBytes: $0.totalBytes,
+                    shardCount: $0.shardCount
+                )
+            }
+            .sorted { lhs, rhs in
+                if lhs.totalBytes > 0 && rhs.totalBytes > 0 && lhs.totalBytes != rhs.totalBytes {
+                    return lhs.totalBytes < rhs.totalBytes
+                }
+                return lhs.quantTag.localizedStandardCompare(rhs.quantTag) == .orderedAscending
+            }
+
+        let recommended = chooseRecommendedQuant(from: variants)
+        return HFRepoDetail(
+            repoID: payload.id ?? repoID,
+            totalWeightBytes: totalWeightBytes,
+            ggufVariants: variants,
+            recommendedQuantTag: recommended
+        )
+    }
+
+    public static func isSecondaryGGUFShard(_ path: String) -> Bool {
+        let lower = (path as NSString).lastPathComponent.lowercased()
+        guard let range = lower.range(of: #"-[0-9]{5}-of-[0-9]{5}\.gguf$"#, options: .regularExpression) else {
+            return false
+        }
+        return !lower[range].hasPrefix("-00001-of-")
+    }
+
+    /// Extracts a clean Hugging Face / `llama.cpp` GGUF manifest quant tag (e.g. `UD-Q4_K_XL`, `Q4_K_M`, `IQ4_XS`, `Q8_0`, `BF16`).
+    public static func extractGGUFQuantTag(from rfilename: String) -> String {
+        let components = rfilename.split(separator: "/").map(String.init)
+        var stem = (rfilename as NSString).lastPathComponent
+        if stem.lowercased().hasSuffix(".gguf") {
+            stem = String(stem.dropLast(5))
+        }
+        if let shardRange = stem.range(of: #"-[0-9]{5}-of-[0-9]{5}$"#, options: .regularExpression) {
+            stem = String(stem[..<shardRange.lowerBound])
+        }
+
+        let pattern = #"(?i)(?:^|[-._])((?:UD-)?(?:IQ[1-4]_[A-Z0-9_]+|TQ[1-2]_[0-9]|Q[2-8]_[A-Z0-9_]+|MXFP4(?:_MOE)?|NVFP4|BF16|FP16|F16|F32))$"#
+        if let regex = try? NSRegularExpression(pattern: pattern),
+           let match = regex.firstMatch(in: stem, range: NSRange(stem.startIndex..., in: stem)),
+           match.numberOfRanges >= 2,
+           let captureRange = Range(match.range(at: 1), in: stem) {
+            return String(stem[captureRange]).uppercased()
+        }
+
+        // If files live in a quant subfolder (e.g. `UD-Q4_K_XL/Model-00001-of-00003.gguf`), prefer the subfolder name.
+        if components.count >= 2 {
+            return components[0]
+        }
+
+        if let lastDash = stem.lastIndex(of: "-") {
+            let tail = String(stem[stem.index(after: lastDash)...])
+            if !tail.isEmpty { return tail }
+        }
+        return stem
+    }
+
+    private static func chooseRecommendedQuant(from variants: [HFGGUFVariant]) -> String? {
+        guard !variants.isEmpty else { return nil }
+        let preferredOrder = [
+            "UD-Q4_K_XL",
+            "Q4_K_M",
+            "UD-Q4_K_M",
+            "Q4_K_L",
+            "IQ4_XS",
+            "IQ4_NL",
+            "Q5_K_M",
+            "MXFP4",
+            "MXFP4_MOE",
+            "Q8_0",
+            "BF16",
+            "F16"
+        ]
+        for pref in preferredOrder {
+            if let hit = variants.first(where: { $0.quantTag.caseInsensitiveCompare(pref) == .orderedSame }) {
+                return hit.quantTag
+            }
+        }
+        return variants.first?.quantTag
     }
 }
 

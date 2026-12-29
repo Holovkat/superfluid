@@ -263,6 +263,17 @@ public enum CLIArgumentBuilder {
             args.append(contentsOf: ["--model-dir", config.modelDir])
         }
 
+        let effectiveRuntime: String = {
+            if config.runtime != .auto {
+                return config.runtime.rawValue
+            }
+            if !config.model.isEmpty {
+                return SuperfluidCLI.inferRuntime(for: config.model)
+            }
+            return "basert"
+        }()
+        let isBaseRT = (effectiveRuntime == "basert")
+
         args.append("--no-tui")
         args.append(contentsOf: ["--http", config.httpAddress])
         args.append(contentsOf: ["--max-batch", String(max(1, config.maxBatch))])
@@ -271,20 +282,28 @@ public enum CLIArgumentBuilder {
             args.append(contentsOf: ["--max-context", config.maxContext])
         }
 
-        if config.kvBits != .auto {
+        // `--kv-bits` is accepted ONLY by the `basert` runtime; `llamacpp` and `mlx`
+        // exit with status 2 if `--kv-bits` is passed.
+        if isBaseRT && config.kvBits != .auto {
             args.append(contentsOf: ["--kv-bits", config.kvBits.rawValue])
         }
 
         if config.speculate != .auto {
-            args.append(contentsOf: ["--speculate", config.speculate.rawValue])
+            // `mtp-head` is only supported on `basert`; on `llamacpp`/`mlx` fall back to `prompt-lookup`.
+            if !isBaseRT && config.speculate == .mtpHead {
+                args.append(contentsOf: ["--speculate", SpeculateOption.promptLookup.rawValue])
+            } else {
+                args.append(contentsOf: ["--speculate", config.speculate.rawValue])
+            }
         }
 
         if config.runtime != .auto {
             args.append(contentsOf: ["--runtime", config.runtime.rawValue])
         }
 
+        // `--park-lossy` is `basert`-only; degrade gracefully to lossless `--park` on `llamacpp`/`mlx`.
         if config.parkLossy {
-            args.append("--park-lossy")
+            args.append(isBaseRT ? "--park-lossy" : "--park")
         } else if config.park {
             args.append("--park")
         }

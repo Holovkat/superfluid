@@ -73,6 +73,16 @@ final class ServiceController: NSObject, ObservableObject {
     @Published private(set) var isLoadingCatalog = false
     @Published private(set) var catalogError: String?
 
+    @Published var catalogSourceMode: CatalogSourceMode = .basertCatalog
+    @Published var hfFilter: HFRuntimeFilter = .all
+    @Published var hfSearchQuery: String = ""
+    @Published private(set) var hfModels: [HFHubModel] = []
+    @Published private(set) var isSearchingHF = false
+    @Published private(set) var hfSearchError: String?
+    @Published private(set) var hfRepoDetails: [String: HFRepoDetail] = [:]
+    @Published private(set) var loadingHFRepoIDs: Set<String> = []
+    @Published var selectedHFQuantByRepo: [String: String] = [:]
+
     @Published private(set) var localModels: [LocalDiscoveredModel] = []
     @Published private(set) var isScanningFolders = false
 
@@ -83,10 +93,12 @@ final class ServiceController: NSObject, ObservableObject {
     @Published private(set) var runtimeInstallError: String?
 
     @Published var selectedStudioTab: StudioTab = .overview
+    @Published var studioSearchQuery: String = ""
     @Published var appearanceMode: AppearanceMode
     @Published var launchAtLogin: Bool = LoginItemManager.isEnabled
     @Published var actionError: String?
     @Published var copiedEndpointFeedback = false
+    @Published private(set) var copiedModelName: String?
     @Published var lastServeLogTail: String = ""
 
     /// Runtime installation confirmation prompt when pulling a model whose runtime is not yet installed.
@@ -95,7 +107,10 @@ final class ServiceController: NSObject, ObservableObject {
     // MARK: - Internal Handles
 
     private let httpClient = SuperfluidHTTPClient()
+    private let hfHubClient = HuggingFaceHubClient()
     private let telemetryStore = TelemetryStore()
+    private var hfSearchTask: Task<Void, Never>?
+    private var copiedModelResetTask: Task<Void, Never>?
     private var managedProcess: Process?
     private var managedPID: Int32?
     private var serveLogHandle: FileHandle?
@@ -118,21 +133,42 @@ final class ServiceController: NSObject, ObservableObject {
     }
 
     var activeModelDisplayName: String {
-        if let propModel = props?.activeModelName, !propModel.isEmpty {
-            return propModel
-        }
-        if !activeConfig.model.isEmpty {
-            return activeConfig.model
+        if state.isRunning {
+            if let propModel = props?.activeModelName, !propModel.isEmpty {
+                return propModel
+            }
+            if !activeConfig.model.isEmpty {
+                return activeConfig.model
+            }
         }
         if !draftConfig.model.isEmpty {
             return draftConfig.model
         }
+        if !activeConfig.model.isEmpty {
+            return activeConfig.model
+        }
         return "No model selected"
+    }
+
+    /// Canonical model identifier (including namespace) to copy when clicking the active model name.
+    var activeModelCopyName: String {
+        if state.isRunning, let propModel = props?.activeModelName, !propModel.isEmpty {
+            return propModel
+        }
+        let raw = !draftConfig.model.isEmpty ? draftConfig.model : activeConfig.model
+        guard !raw.isEmpty else { return "" }
+        if let dl = catalogResponse.downloaded.first(where: { $0.id == raw }) {
+            return dl.displayName
+        }
+        if let local = localModels.first(where: { $0.path == raw }) {
+            return local.displayName
+        }
+        return raw
     }
 
     var activeRuntimeSummary: String {
         var parts: [String] = []
-        if let props {
+        if state.isRunning, let props {
             parts.append(props.runtimeID)
             parts.append(props.backendName)
             if let ctx = props.maxContext, ctx > 0 {
@@ -220,6 +256,7 @@ final class ServiceController: NSObject, ObservableObject {
         refreshCatalog(forceRefresh: false)
         refreshRuntimes()
         scanLocalFolders()
+        searchHuggingFace()
         startPollingLoop()
     }
 
@@ -345,10 +382,17 @@ final class ServiceController: NSObject, ObservableObject {
             if case .draining = self.state {
                 // Stay in draining state until endpoint drops or process exits.
             } else {
+                let wasRunning = self.state.isRunning
                 self.state = .running(adopted: adopted, pid: pid)
+                if !wasRunning {
+                    // Refresh downloaded models & local folders after a new pull/start lands.
+                    self.refreshCatalog(forceRefresh: false)
+                    self.scanLocalFolders()
+                }
             }
         } else {
             self.health = nil
+            self.props = nil
             self.slots = []
             if case .draining = self.state {
                 if psInfo == nil && managedProcess?.isRunning != true {
@@ -465,6 +509,7 @@ final class ServiceController: NSObject, ObservableObject {
         }
 
         actionError = nil
+        pendingRuntimeInstallPrompt = nil
         saveSettings()
         activeConfig = config
         state = .starting
@@ -533,8 +578,9 @@ final class ServiceController: NSObject, ObservableObject {
                     } else if exited.terminationStatus != 0 {
                         let detail = self.lastServeLogTail.isEmpty
                             ? "Exited (code \(exited.terminationStatus)) — see Serve Log"
-                            : "Exited (\(exited.terminationStatus)): \(self.lastServeLogTail.prefix(80))"
+                            : "Exited (\(exited.terminationStatus)): \(self.lastServeLogTail.prefix(140))"
                         self.state = .failed(detail)
+                        self.actionError = detail
                     } else {
                         self.state = .stopped
                     }
@@ -667,27 +713,36 @@ final class ServiceController: NSObject, ObservableObject {
         managedPID = nil
     }
 
+    func dismissErrorBanner() {
+        actionError = nil
+        if case .failed = state {
+            state = .stopped
+        }
+    }
+
     // MARK: - Model Selection & Switching
 
     func selectModel(_ specifier: String, runtimeOverride: RuntimeChoice? = nil, autoStartOrRestart: Bool = false) {
         draftConfig.model = specifier
         draftConfig.modelDir = ""
-        if let runtimeOverride {
-            draftConfig.runtime = runtimeOverride
+        // Always reset runtime to the caller's override or `.auto` so a previous model's
+        // manual runtime (e.g. `.llamacpp` from a `.gguf` file) never poisons a BaseRT or MLX pull!
+        draftConfig.runtime = runtimeOverride ?? .auto
+        actionError = nil
+        pendingRuntimeInstallPrompt = nil
+        if case .failed = state {
+            state = .stopped
         }
         hasAdoptedInitialServer = true
         saveSettings()
 
         if autoStartOrRestart {
-            let neededRuntime = runtimeOverride == .auto || runtimeOverride == nil
-                ? SuperfluidCLI.inferRuntime(for: specifier)
-                : runtimeOverride!.rawValue
-            if !isRuntimeReady(neededRuntime) {
-                pendingRuntimeInstallPrompt = (neededRuntime, specifier)
-                openStudio(tab: .parameters)
-                return
-            }
-            if state.isRunning {
+            // `superfluid serve` automatically installs `llamacpp` or `mlx` on first use when needed,
+            // so launch directly and stream live progress into the popover & Studio banners.
+            if state.isRunning || state.isBusyTransition {
+                if case .pulling = state {
+                    cancelPull()
+                }
                 restartServer()
             } else {
                 startServer()
@@ -745,6 +800,98 @@ final class ServiceController: NSObject, ObservableObject {
                 }
             }
         }
+    }
+
+    // MARK: - Hugging Face Hub Live Search
+
+    func searchHuggingFace(query: String? = nil, filter: HFRuntimeFilter? = nil, debounceMilliseconds: Int = 0) {
+        if let query { hfSearchQuery = query }
+        if let filter { hfFilter = filter }
+
+        let effectiveQuery = hfSearchQuery
+        let effectiveFilter = hfFilter
+        let client = hfHubClient
+
+        hfSearchTask?.cancel()
+        isSearchingHF = true
+        hfSearchError = nil
+
+        hfSearchTask = Task { [weak self] in
+            if debounceMilliseconds > 0 {
+                try? await Task.sleep(for: .milliseconds(debounceMilliseconds))
+            }
+            guard !Task.isCancelled else { return }
+            do {
+                let models = try await client.searchModels(query: effectiveQuery, filter: effectiveFilter, limit: 30)
+                guard !Task.isCancelled else { return }
+                await MainActor.run {
+                    guard let self else { return }
+                    self.hfModels = models
+                    self.isSearchingHF = false
+                    // Preload file size / GGUF quant variants for the top visible models so tags appear immediately.
+                    for topModel in models.prefix(6) {
+                        self.loadHFRepoDetailIfNeeded(for: topModel)
+                    }
+                }
+            } catch is CancellationError {
+                return
+            } catch {
+                guard !Task.isCancelled else { return }
+                await MainActor.run {
+                    guard let self else { return }
+                    self.hfSearchError = error.localizedDescription
+                    self.isSearchingHF = false
+                }
+            }
+        }
+    }
+
+    func loadHFRepoDetailIfNeeded(for model: HFHubModel) {
+        let repoID = model.id
+        guard hfRepoDetails[repoID] == nil, !loadingHFRepoIDs.contains(repoID) else { return }
+        loadingHFRepoIDs.insert(repoID)
+        let client = hfHubClient
+
+        Task { [weak self] in
+            do {
+                let detail = try await client.fetchRepoDetail(repoID: repoID)
+                await MainActor.run {
+                    guard let self else { return }
+                    self.hfRepoDetails[repoID] = detail
+                    self.loadingHFRepoIDs.remove(repoID)
+                    if self.selectedHFQuantByRepo[repoID] == nil, let rec = detail.recommendedQuantTag {
+                        self.selectedHFQuantByRepo[repoID] = rec
+                    }
+                }
+            } catch {
+                await MainActor.run {
+                    _ = self?.loadingHFRepoIDs.remove(repoID)
+                }
+            }
+        }
+    }
+
+    func resolvedHFServeSpecifier(for model: HFHubModel) -> String {
+        if model.isGGUF {
+            if let chosen = selectedHFQuantByRepo[model.id], !chosen.isEmpty {
+                return "\(model.id):\(chosen)"
+            }
+            if let rec = hfRepoDetails[model.id]?.recommendedQuantTag, !rec.isEmpty {
+                return "\(model.id):\(rec)"
+            }
+        }
+        return model.id
+    }
+
+    func pullAndServeHFModel(_ model: HFHubModel) {
+        let spec = resolvedHFServeSpecifier(for: model)
+        // If the repo ID doesn't visibly carry "mlx" or "gguf", pass the HF card's inferred runtime explicitly.
+        let cliInferred = SuperfluidCLI.inferRuntime(for: spec)
+        let targetRuntime = model.inferredRuntime
+        let override: RuntimeChoice = (targetRuntime != .auto && cliInferred != targetRuntime.rawValue)
+            ? targetRuntime
+            : .auto
+        selectModel(spec, runtimeOverride: override, autoStartOrRestart: true)
     }
 
     func refreshRuntimes() {
@@ -883,6 +1030,25 @@ final class ServiceController: NSObject, ObservableObject {
         let pasteboard = NSPasteboard.general
         pasteboard.clearContents()
         pasteboard.setString(cmd, forType: .string)
+    }
+
+    func copyModelName(_ modelName: String) {
+        let trimmed = modelName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        let pasteboard = NSPasteboard.general
+        pasteboard.clearContents()
+        pasteboard.setString(trimmed, forType: .string)
+        copiedModelName = trimmed
+        copiedModelResetTask?.cancel()
+        copiedModelResetTask = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(1.6))
+            guard !Task.isCancelled else { return }
+            await MainActor.run {
+                if self?.copiedModelName == trimmed {
+                    self?.copiedModelName = nil
+                }
+            }
+        }
     }
 
     func openInFinder(_ url: URL) {

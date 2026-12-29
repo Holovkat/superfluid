@@ -6,7 +6,6 @@ import SwiftUI
 struct StudioWindowView: View {
     @ObservedObject var controller: ServiceController
     @Environment(\.colorScheme) private var systemColorScheme
-    @State private var quickPullInput = ""
 
     private var palette: TactilePalette {
         TactilePalette.resolve(mode: controller.appearanceMode, systemScheme: systemColorScheme)
@@ -15,8 +14,9 @@ struct StudioWindowView: View {
     var body: some View {
         HStack(spacing: 16) {
             leftIconRail
-            VStack(spacing: 14) {
+            VStack(spacing: 12) {
                 topStudioHeaderBar
+                studioActivityAndErrorBanner
                 contentArea
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -141,28 +141,28 @@ struct StudioWindowView: View {
                 controller.refreshCatalog(forceRefresh: false)
                 controller.refreshRuntimes()
                 controller.scanLocalFolders()
+                if controller.selectedStudioTab == .catalog && controller.catalogSourceMode == .huggingFaceHub {
+                    controller.searchHuggingFace()
+                }
             }
 
             Spacer(minLength: 8)
 
-            // Recessed Quick-Pull / Search Well (expanded cleanly in place of redundant theme switcher)
+            // Recessed Quick-Pull / Search Well (live-filters Overview/Catalog/Folders; pulls org/model[:tag] on ↵)
             HStack(spacing: 8) {
                 Image(systemName: "magnifyingglass")
                     .font(.system(size: 11.5))
                     .foregroundStyle(palette.inkMuted)
-                TextField("Search or pull HF org/model[:tag] and press ↵…", text: $quickPullInput)
+                TextField("Filter models, or type org/model[:tag] and press ↵ to pull…", text: $controller.studioSearchQuery)
                     .textFieldStyle(.plain)
                     .font(.system(size: 12))
                     .foregroundStyle(palette.ink)
                     .onSubmit {
-                        let trimmed = quickPullInput.trimmingCharacters(in: .whitespacesAndNewlines)
-                        guard !trimmed.isEmpty else { return }
-                        controller.selectModel(trimmed, runtimeOverride: .auto, autoStartOrRestart: true)
-                        quickPullInput = ""
+                        handleHeaderSearchSubmit()
                     }
-                if !quickPullInput.isEmpty {
+                if !controller.studioSearchQuery.isEmpty {
                     Button {
-                        quickPullInput = ""
+                        controller.studioSearchQuery = ""
                     } label: {
                         Image(systemName: "xmark.circle.fill")
                             .font(.system(size: 11.5))
@@ -171,17 +171,16 @@ struct StudioWindowView: View {
                     .buttonStyle(.plain)
                     .help("Clear")
 
-                    Button {
-                        let trimmed = quickPullInput.trimmingCharacters(in: .whitespacesAndNewlines)
-                        guard !trimmed.isEmpty else { return }
-                        controller.selectModel(trimmed, runtimeOverride: .auto, autoStartOrRestart: true)
-                        quickPullInput = ""
-                    } label: {
-                        Image(systemName: "arrow.down.circle.fill")
-                            .foregroundStyle(palette.coral)
+                    if looksLikeModelSpecifier(controller.studioSearchQuery) {
+                        Button {
+                            handleHeaderSearchSubmit()
+                        } label: {
+                            Image(systemName: "arrow.down.circle.fill")
+                                .foregroundStyle(palette.coral)
+                        }
+                        .buttonStyle(.plain)
+                        .help("Pull & Serve \(controller.studioSearchQuery.trimmingCharacters(in: .whitespacesAndNewlines))")
                     }
-                    .buttonStyle(.plain)
-                    .help("Pull & Serve")
                 }
             }
             .padding(.horizontal, 14)
@@ -190,19 +189,195 @@ struct StudioWindowView: View {
             .tactileWellPill(palette)
 
             // High-Contrast Primary Pill CTA
-            TactileObsidianPillButton(
-                title: primaryCTATitle,
-                systemImage: primaryCTAIcon,
-                palette: palette
-            ) {
-                if controller.hasPendingChanges || controller.state.isRunning {
-                    controller.restartServer()
-                } else {
-                    controller.startServer()
+            if case .pulling = controller.state {
+                TactileObsidianPillButton(
+                    title: "Cancel Pull",
+                    systemImage: "xmark",
+                    palette: palette
+                ) {
+                    controller.cancelPull()
+                }
+            } else {
+                TactileObsidianPillButton(
+                    title: primaryCTATitle,
+                    systemImage: primaryCTAIcon,
+                    palette: palette,
+                    isDisabled: controller.state.isBusyTransition
+                ) {
+                    if controller.hasPendingChanges || controller.state.isRunning {
+                        controller.restartServer()
+                    } else {
+                        controller.startServer()
+                    }
                 }
             }
         }
         .padding(.horizontal, 4)
+    }
+
+    private func looksLikeModelSpecifier(_ raw: String) -> Bool {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.contains("/") || trimmed.hasSuffix(".base") || trimmed.hasSuffix(".gguf")
+    }
+
+    private func handleHeaderSearchSubmit() {
+        let trimmed = controller.studioSearchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        if looksLikeModelSpecifier(trimmed) {
+            controller.selectModel(trimmed, runtimeOverride: .auto, autoStartOrRestart: true)
+            controller.studioSearchQuery = ""
+        } else {
+            controller.selectedStudioTab = .catalog
+        }
+    }
+
+    @ViewBuilder
+    private var studioActivityAndErrorBanner: some View {
+        if let prompt = controller.pendingRuntimeInstallPrompt {
+            HStack(spacing: 10) {
+                Circle().fill(palette.coral).frame(width: 8, height: 8)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Runtime `\(prompt.runtimeID)` is not installed yet")
+                        .font(.system(size: 12, weight: .bold))
+                    Text("Required to pull/serve \(prompt.modelSpecifier). Install `\(prompt.runtimeID)` now and start automatically?")
+                        .font(.system(size: 11))
+                        .foregroundStyle(palette.inkSecondary)
+                }
+                Spacer()
+                if controller.installingRuntimeID != nil {
+                    ProgressView().controlSize(.small)
+                    Text(controller.runtimeInstallLog.last ?? "Installing…")
+                        .font(.system(size: 10.5, design: .monospaced))
+                        .foregroundStyle(palette.inkSecondary)
+                        .lineLimit(1)
+                } else {
+                    Button("Dismiss") {
+                        controller.pendingRuntimeInstallPrompt = nil
+                        controller.dismissErrorBanner()
+                    }
+                    .buttonStyle(.plain)
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(palette.inkSecondary)
+
+                    TactileObsidianPillButton(title: "Install & Serve", systemImage: "arrow.down.circle", palette: palette) {
+                        controller.installRuntime(prompt.runtimeID, thenServeModel: prompt.modelSpecifier)
+                    }
+                }
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 10)
+            .tactileCard(palette, cornerRadius: 16)
+        } else if case .pulling(let progress) = controller.state {
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(spacing: 8) {
+                    ProgressView().controlSize(.small)
+                    Text("Pulling \(controller.activeConfig.model)…")
+                        .font(.system(size: 12, weight: .bold))
+                    Spacer()
+                    Text(progress.summaryText)
+                        .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                        .foregroundStyle(palette.coral)
+                    Button("Cancel") {
+                        controller.cancelPull()
+                    }
+                    .buttonStyle(.plain)
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(palette.coral)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 4)
+                    .tactileRaised(palette, cornerRadius: 999)
+                }
+                TactileProgressGroove(
+                    fraction: (progress.percent ?? 2) / 100.0,
+                    palette: palette,
+                    useCoralFill: true
+                )
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 10)
+            .tactileCard(palette, cornerRadius: 16)
+        } else if case .starting = controller.state {
+            HStack(spacing: 10) {
+                ProgressView().controlSize(.small)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Starting \(controller.activeConfig.model.isEmpty ? controller.draftConfig.model : controller.activeConfig.model)…")
+                        .font(.system(size: 12, weight: .bold))
+                    if !controller.lastServeLogTail.isEmpty {
+                        Text(controller.lastServeLogTail)
+                            .font(.system(size: 10.5, design: .monospaced))
+                            .foregroundStyle(palette.inkSecondary)
+                            .lineLimit(1)
+                    }
+                }
+                Spacer()
+                Button("Cancel") {
+                    controller.cancelPull()
+                }
+                .buttonStyle(.plain)
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(palette.coral)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 4)
+                .tactileRaised(palette, cornerRadius: 999)
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 10)
+            .tactileCard(palette, cornerRadius: 16)
+        } else if case .draining = controller.state {
+            HStack(spacing: 10) {
+                ProgressView().controlSize(.small)
+                Text("Draining active requests before stopping…")
+                    .font(.system(size: 12, weight: .semibold))
+                Spacer()
+                Button("Force Stop") {
+                    controller.stopServer(drain: false)
+                }
+                .buttonStyle(.plain)
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(palette.coral)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 4)
+                .tactileRaised(palette, cornerRadius: 999)
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 10)
+            .tactileCard(palette, cornerRadius: 16)
+        } else if let err = studioVisibleError {
+            HStack(spacing: 10) {
+                Image(systemName: "exclamationmark.triangle.fill")
+                    .foregroundStyle(palette.coral)
+                Text(err)
+                    .font(.system(size: 11.5, weight: .medium))
+                    .foregroundStyle(palette.ink)
+                    .lineLimit(2)
+                    .textSelection(.enabled)
+                Spacer()
+                Button("Serve Log") {
+                    controller.openInFinder(controller.serveLogURL)
+                }
+                .buttonStyle(.plain)
+                .font(.caption.weight(.semibold))
+                .padding(.horizontal, 10)
+                .padding(.vertical, 4)
+                .tactileRaised(palette, cornerRadius: 999)
+
+                Button("Dismiss") {
+                    controller.dismissErrorBanner()
+                }
+                .buttonStyle(.plain)
+                .font(.caption)
+                .foregroundStyle(palette.inkSecondary)
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 9)
+            .tactileCard(palette, cornerRadius: 16)
+        }
+    }
+
+    private var studioVisibleError: String? {
+        if let err = controller.actionError, !err.isEmpty { return err }
+        if case .failed(let msg) = controller.state { return msg }
+        return nil
     }
 
     private var primaryCTATitle: String {
@@ -421,18 +596,27 @@ private struct StudioOverviewBentoTab: View {
             .padding(.vertical, 5)
             .tactileWellPill(palette)
 
-            // Tactile Capsule Rows for Models
-            ScrollView(.vertical, showsIndicators: false) {
+            // Tactile Capsule Rows for Models (all discovered & installed models, scrollable + live-filtered)
+            ScrollView(.vertical, showsIndicators: true) {
                 VStack(spacing: 9) {
-                    ForEach(combinedModels.prefix(4), id: \.specifier) { item in
-                        modelCapsuleRow(item: item)
+                    if combinedModels.isEmpty {
+                        Text(controller.studioSearchQuery.isEmpty
+                             ? "No downloaded or local models yet — pull one above or browse Catalog."
+                             : "No installed models match '\(controller.studioSearchQuery)'.")
+                            .font(.caption)
+                            .foregroundStyle(palette.inkSecondary)
+                            .padding(.vertical, 8)
+                    } else {
+                        ForEach(combinedModels, id: \.specifier) { item in
+                            modelCapsuleRow(item: item)
+                        }
                     }
 
                     // Quick Parameter Capsule Strip
                     HStack(spacing: 8) {
                         quickParamPill(label: "LANES", value: "\(controller.draftConfig.maxBatch)")
                         quickParamPill(label: "SPEC", value: controller.draftConfig.speculate.rawValue.uppercased())
-                        quickParamPill(label: "KV", value: (controller.props?.effectiveKVPool ?? controller.draftConfig.kvBits.rawValue).uppercased())
+                        quickParamPill(label: "KV", value: ((controller.state.isRunning ? controller.props?.effectiveKVPool : nil) ?? controller.draftConfig.kvBits.rawValue).uppercased())
                     }
                     .padding(.top, 4)
                 }
@@ -469,34 +653,66 @@ private struct StudioOverviewBentoTab: View {
         let title: String
         let sizeTag: String
         let runtime: String
-        let isActive: Bool
+        let isSelected: Bool
+        let isLiveRunning: Bool
+        let isBusyTarget: Bool
+    }
+
+    private func isModelMatching(_ target: String, idOrPath: String, displayName: String) -> Bool {
+        guard !target.isEmpty else { return false }
+        if target == idOrPath || target == displayName { return true }
+        let baseTarget = target.split(separator: ":").first.map(String.init) ?? target
+        let baseID = idOrPath.split(separator: ":").first.map(String.init) ?? idOrPath
+        if baseTarget == displayName || baseTarget == baseID { return true }
+        return false
     }
 
     private func overviewModelEntries() -> [OverviewModelItem] {
         var seen = Set<String>()
         var items: [OverviewModelItem] = []
+        let filterQuery = controller.studioSearchQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+
+        let liveModel = controller.state.isRunning ? (controller.props?.activeModelName ?? controller.activeConfig.model) : ""
+        let busyModel = controller.state.isBusyTransition ? controller.activeConfig.model : ""
 
         for dl in controller.catalogResponse.downloaded {
-            let active = controller.draftConfig.model == dl.id || controller.activeModelDisplayName == dl.displayName
+            if !filterQuery.isEmpty {
+                let hay = "\(dl.id) \(dl.displayName) \(dl.runtime)".lowercased()
+                if !hay.contains(filterQuery) { continue }
+            }
+            let selected = isModelMatching(controller.draftConfig.model, idOrPath: dl.id, displayName: dl.displayName)
+            let live = isModelMatching(liveModel, idOrPath: dl.id, displayName: dl.displayName)
+            let busy = isModelMatching(busyModel, idOrPath: dl.id, displayName: dl.displayName)
             if seen.insert(dl.displayName).inserted {
                 items.append(OverviewModelItem(
                     specifier: dl.id,
                     title: dl.displayName,
                     sizeTag: Formatters.byteSize(dl.size),
                     runtime: dl.runtime,
-                    isActive: active
+                    isSelected: selected,
+                    isLiveRunning: live,
+                    isBusyTarget: busy
                 ))
             }
         }
         for local in controller.localModels {
-            let active = controller.draftConfig.model == local.path || controller.activeModelDisplayName == local.displayName
+            if !filterQuery.isEmpty {
+                let hay = "\(local.displayName) \(local.path) \(local.runtime)".lowercased()
+                if !hay.contains(filterQuery) { continue }
+            }
+            let selected = controller.draftConfig.model == local.path
+                || isModelMatching(controller.draftConfig.model, idOrPath: local.path, displayName: local.displayName)
+            let live = controller.state.isRunning && (controller.activeConfig.model == local.path || liveModel == local.displayName)
+            let busy = controller.state.isBusyTransition && controller.activeConfig.model == local.path
             if seen.insert(local.displayName).inserted {
                 items.append(OverviewModelItem(
                     specifier: local.path,
                     title: local.displayName,
                     sizeTag: Formatters.byteSize(local.sizeBytes),
                     runtime: local.runtime,
-                    isActive: active
+                    isSelected: selected,
+                    isLiveRunning: live,
+                    isBusyTarget: busy
                 ))
             }
         }
@@ -504,43 +720,78 @@ private struct StudioOverviewBentoTab: View {
     }
 
     private func modelCapsuleRow(item: OverviewModelItem) -> some View {
-        Button {
-            controller.selectModel(item.specifier, autoStartOrRestart: false)
-        } label: {
-            HStack(spacing: 9) {
-                Circle()
-                    .fill(item.isActive ? AnyShapeStyle(palette.obsidianGradient) : AnyShapeStyle(palette.raisedGradient))
-                    .overlay(Circle().stroke(palette.bevelGradient, lineWidth: item.isActive ? 0 : 0.8))
-                    .frame(width: 24, height: 24)
-                    .overlay {
-                        Image(systemName: "checkmark")
-                            .font(.system(size: 10, weight: .bold))
-                            .foregroundStyle(item.isActive ? palette.obsidianFg : palette.inkMuted.opacity(0.6))
-                    }
-
-                TactileMicroTag(text: item.sizeTag, palette: palette)
-
-                Text(item.title)
-                    .font(.system(size: 12, weight: .medium))
-                    .foregroundStyle(palette.ink)
-                    .lineLimit(1)
-                    .truncationMode(.middle)
-
-                Spacer(minLength: 4)
-
-                if item.isActive {
+        HStack(spacing: 8) {
+            Button {
+                controller.selectModel(item.specifier, runtimeOverride: .auto, autoStartOrRestart: false)
+            } label: {
+                HStack(spacing: 8) {
                     Circle()
-                        .fill(palette.coral)
-                        .frame(width: 6, height: 6)
-                        .shadow(color: palette.coral.opacity(0.6), radius: 3)
+                        .fill(item.isSelected ? AnyShapeStyle(palette.obsidianGradient) : AnyShapeStyle(palette.raisedGradient))
+                        .overlay(Circle().stroke(palette.bevelGradient, lineWidth: item.isSelected ? 0 : 0.8))
+                        .frame(width: 22, height: 22)
+                        .overlay {
+                            Image(systemName: "checkmark")
+                                .font(.system(size: 9.5, weight: .bold))
+                                .foregroundStyle(item.isSelected ? palette.obsidianFg : palette.inkMuted.opacity(0.45))
+                        }
+
+                    TactileMicroTag(text: item.sizeTag, palette: palette)
                 }
+                .contentShape(Rectangle())
             }
-            .padding(.horizontal, 10)
-            .padding(.vertical, 8)
-            .tactileRaised(palette, cornerRadius: 999)
-            .contentShape(Capsule())
+            .buttonStyle(.plain)
+            .help("Select \(item.title)")
+
+            TactileCopyableModelName(
+                displayText: item.title,
+                copyValue: item.title,
+                palette: palette,
+                font: .system(size: 11.5, weight: item.isSelected ? .semibold : .medium)
+            ) { copied in
+                controller.copyModelName(copied)
+            }
+
+            Spacer(minLength: 2)
+
+            if item.isLiveRunning {
+                HStack(spacing: 4) {
+                    Circle()
+                        .fill(palette.emerald)
+                        .frame(width: 5.5, height: 5.5)
+                    Text("LIVE")
+                        .font(.system(size: 9, weight: .bold, design: .monospaced))
+                        .foregroundStyle(palette.emerald)
+                }
+                .padding(.horizontal, 8)
+                .padding(.vertical, 4)
+            } else if item.isBusyTarget {
+                ProgressView().controlSize(.mini)
+                    .padding(.horizontal, 6)
+            } else {
+                Button("Serve") {
+                    controller.selectModel(item.specifier, runtimeOverride: .auto, autoStartOrRestart: true)
+                }
+                .buttonStyle(.plain)
+                .font(.system(size: 10.5, weight: .semibold))
+                .foregroundStyle(item.isSelected ? palette.obsidianFg : palette.ink)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 4)
+                .background {
+                    if item.isSelected {
+                        Capsule().fill(palette.obsidianGradient)
+                    } else {
+                        Capsule()
+                            .fill(palette.raisedGradient)
+                            .overlay(Capsule().stroke(palette.bevelGradient, lineWidth: 0.8))
+                    }
+                }
+                .disabled(controller.state.isBusyTransition)
+            }
         }
-        .buttonStyle(.plain)
+        .padding(.leading, 9)
+        .padding(.trailing, 8)
+        .padding(.vertical, 7)
+        .tactileRaised(palette, cornerRadius: 999)
     }
 
     private func quickParamPill(label: String, value: String) -> some View {
@@ -992,22 +1243,36 @@ private struct HubModelsTab: View {
     }
 
     private var filteredCatalog: [CatalogEntry] {
-        controller.catalogResponse.catalog.filter { entry in
+        let headerQ = controller.studioSearchQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let localQ = searchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return controller.catalogResponse.catalog.filter { entry in
             if onlyMetalCompatible && entry.isCUDAOnly { return false }
             if hideSpeculators && entry.isSpeculator { return false }
             if selectedFamily != "All" && entry.family != selectedFamily { return false }
-            if !searchText.isEmpty {
-                let q = searchText.lowercased()
-                let hay = "\(entry.modelID) \(entry.quant ?? "") \(entry.arch ?? "") \(entry.file ?? "")".lowercased()
-                if !hay.contains(q) { return false }
-            }
+            let hay = "\(entry.modelID) \(entry.quant ?? "") \(entry.arch ?? "") \(entry.file ?? "")".lowercased()
+            if !localQ.isEmpty && !hay.contains(localQ) { return false }
+            if !headerQ.isEmpty && !looksLikeDirectPath(headerQ) && !hay.contains(headerQ) { return false }
             return true
         }
     }
 
+    private var filteredHFModels: [HFHubModel] {
+        let headerQ = controller.studioSearchQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !headerQ.isEmpty, !looksLikeDirectPath(headerQ) else {
+            return controller.hfModels
+        }
+        return controller.hfModels.filter { model in
+            "\(model.id) \(model.tags.joined(separator: " "))".lowercased().contains(headerQ)
+        }
+    }
+
+    private func looksLikeDirectPath(_ q: String) -> Bool {
+        q.hasPrefix("/") || q.hasPrefix("~")
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
-            // Custom Hugging Face Pull Card
+            // Direct Hugging Face / BaseRT Specifier Pull Card
             HStack(spacing: 10) {
                 HStack(spacing: 8) {
                     Image(systemName: "arrow.down.circle")
@@ -1015,6 +1280,11 @@ private struct HubModelsTab: View {
                     TextField("org/model[:tag] — e.g. unsloth/Qwen3.8-27B-GGUF:UD-Q4_K_M or mlx-community/gemma-4-12B-4bit", text: $customModelInput)
                         .textFieldStyle(.plain)
                         .font(.system(size: 12))
+                        .onSubmit {
+                            let id = customModelInput.trimmingCharacters(in: .whitespacesAndNewlines)
+                            guard !id.isEmpty else { return }
+                            controller.selectModel(id, runtimeOverride: .auto, autoStartOrRestart: true)
+                        }
                     let trimmed = customModelInput.trimmingCharacters(in: .whitespacesAndNewlines)
                     if !trimmed.isEmpty {
                         TactileMicroTag(text: SuperfluidCLI.inferRuntime(for: trimmed), palette: palette)
@@ -1038,7 +1308,7 @@ private struct HubModelsTab: View {
             .padding(14)
             .tactileCard(palette, cornerRadius: 20)
 
-            // Installed Hub Models
+            // Installed Hub Models + Error Visibility
             VStack(alignment: .leading, spacing: 8) {
                 HStack {
                     Text("Installed Hub Models (\(controller.catalogResponse.downloaded.count))")
@@ -1067,12 +1337,41 @@ private struct HubModelsTab: View {
                     .disabled(controller.isLoadingCatalog)
                 }
 
+                if let catErr = controller.catalogError {
+                    HStack(spacing: 8) {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .foregroundStyle(palette.coral)
+                        Text("Catalog error: \(catErr)")
+                            .font(.caption)
+                            .foregroundStyle(palette.ink)
+                            .lineLimit(2)
+                        Spacer()
+                        Button("Retry") {
+                            controller.refreshCatalog(forceRefresh: false)
+                        }
+                        .buttonStyle(.plain)
+                        .font(.caption.weight(.semibold))
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 4)
+                        .tactileRaised(palette, cornerRadius: 999)
+                    }
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 8)
+                    .tactileWell(palette, cornerRadius: 12)
+                }
+
                 ForEach(controller.catalogResponse.downloaded) { model in
                     HStack(spacing: 10) {
                         TactileMicroTag(text: model.runtime, palette: palette, isObsidian: true)
                         VStack(alignment: .leading, spacing: 2) {
-                            Text(model.id)
-                                .font(.caption.weight(.semibold).monospaced())
+                            TactileCopyableModelName(
+                                displayText: model.id,
+                                copyValue: model.id,
+                                palette: palette,
+                                font: .caption.weight(.semibold).monospaced()
+                            ) { copied in
+                                controller.copyModelName(copied)
+                            }
                             Text("\(Formatters.byteSize(model.size)) · \(model.path)")
                                 .font(.caption2)
                                 .foregroundStyle(palette.inkSecondary)
@@ -1090,8 +1389,16 @@ private struct HubModelsTab: View {
                         .padding(.vertical, 5)
                         .tactileRaised(palette, cornerRadius: 999)
 
-                        TactileObsidianPillButton(title: "Serve", palette: palette) {
-                            controller.selectModel(model.id, autoStartOrRestart: true)
+                        let isThisLive = controller.state.isRunning
+                            && (controller.activeConfig.model == model.id || controller.props?.activeModelName == model.displayName)
+                        let isThisBusy = controller.state.isBusyTransition && controller.activeConfig.model == model.id
+
+                        TactileObsidianPillButton(
+                            title: isThisLive ? "Running" : (isThisBusy ? "Starting…" : "Serve"),
+                            palette: palette,
+                            isDisabled: isThisLive || controller.state.isBusyTransition
+                        ) {
+                            controller.selectModel(model.id, runtimeOverride: .auto, autoStartOrRestart: true)
                         }
                     }
                     .padding(.horizontal, 12)
@@ -1102,94 +1409,444 @@ private struct HubModelsTab: View {
             .padding(14)
             .tactileCard(palette, cornerRadius: 20)
 
-            // Searchable Catalog
+            // Dual-Source Browser: Curated BaseRT Catalog vs Live Hugging Face Hub (MLX & GGUF)
             VStack(alignment: .leading, spacing: 10) {
-                HStack(spacing: 10) {
-                    HStack(spacing: 6) {
-                        Image(systemName: "magnifyingglass").foregroundStyle(palette.inkMuted)
-                        TextField("Search catalog (Qwen, Gemma, Llama, Q4…)", text: $searchText)
-                            .textFieldStyle(.plain)
-                            .font(.system(size: 12))
+                HStack(spacing: 12) {
+                    TactileSegmentedControl(
+                        options: CatalogSourceMode.allCases,
+                        selection: $controller.catalogSourceMode,
+                        palette: palette
+                    ) { mode in
+                        switch mode {
+                        case .basertCatalog:
+                            "BaseRT Catalog (\(controller.catalogResponse.catalog.count))"
+                        case .huggingFaceHub:
+                            "Hugging Face Hub (MLX & GGUF)"
+                        }
                     }
-                    .padding(.horizontal, 12)
-                    .frame(width: 260, height: 32)
-                    .tactileWellPill(palette)
 
-                    Picker("Family", selection: $selectedFamily) {
-                        ForEach(families, id: \.self) { fam in Text(fam).tag(fam) }
-                    }
-                    .labelsHidden()
-                    .frame(width: 118)
-
-                    Toggle("Metal-ready", isOn: $onlyMetalCompatible).toggleStyle(.checkbox).font(.caption)
-                    Toggle("Hide drafters", isOn: $hideSpeculators).toggleStyle(.checkbox).font(.caption)
+                    Text(controller.catalogSourceMode == .basertCatalog
+                         ? "Pre-converted Base Compute .base models for Metal"
+                         : "Live Hugging Face search for Apple Silicon MLX & GGUF repos")
+                        .font(.caption2)
+                        .foregroundStyle(palette.inkSecondary)
+                        .lineLimit(1)
 
                     Spacer()
 
-                    TactileMicroTag(text: "\(filteredCatalog.count) MODELS", palette: palette)
-                }
-
-                ScrollView {
-                    LazyVStack(spacing: 8) {
-                        ForEach(filteredCatalog) { entry in
-                            HStack(spacing: 10) {
-                                VStack(alignment: .leading, spacing: 3) {
-                                    HStack(spacing: 6) {
-                                        Text(entry.modelID).font(.caption.weight(.semibold))
-                                        if let quant = entry.quant {
-                                            TactileMicroTag(text: quant, palette: palette)
-                                        }
-                                        if entry.isCUDAOnly {
-                                            TactileMicroTag(text: "CUDA ONLY", palette: palette, dotColor: palette.coral)
-                                        }
-                                        if entry.downloaded {
-                                            TactileMicroTag(text: "INSTALLED", palette: palette, dotColor: palette.emerald)
-                                        }
-                                    }
-                                    Text("\(entry.inferredRuntime) · \(entry.arch ?? "unknown") · \(entry.file ?? "")")
-                                        .font(.caption2)
-                                        .foregroundStyle(palette.inkSecondary)
-                                        .lineLimit(1)
-                                }
-                                Spacer()
-                                fitTag(sizeGB: entry.sizeGigabytes)
-                                Text(Formatters.byteSize(entry.size))
-                                    .font(.caption.monospacedDigit())
-                                    .frame(width: 64, alignment: .trailing)
-
-                                Button(entry.downloaded ? "Serve" : "Pull & Serve") {
-                                    controller.selectModel(entry.serveSpecifier, autoStartOrRestart: true)
-                                }
-                                .buttonStyle(.plain)
-                                .font(.caption.weight(.semibold))
-                                .foregroundStyle(entry.downloaded ? palette.obsidianFg : palette.ink)
-                                .padding(.horizontal, 12)
-                                .padding(.vertical, 6)
-                                .background {
-                                    if entry.downloaded {
-                                        Capsule().fill(palette.obsidianGradient)
-                                    } else {
-                                        Capsule()
-                                            .fill(palette.raisedGradient)
-                                            .overlay(Capsule().stroke(palette.bevelGradient, lineWidth: 0.8))
-                                    }
-                                }
-                                .disabled(entry.isCUDAOnly)
-                                .opacity(entry.isCUDAOnly ? 0.4 : 1)
-                            }
-                            .padding(.horizontal, 12)
-                            .padding(.vertical, 8)
-                            .tactileRaised(palette, cornerRadius: 16)
-                        }
+                    if controller.catalogSourceMode == .basertCatalog {
+                        TactileMicroTag(text: "\(filteredCatalog.count) MODELS", palette: palette)
+                    } else {
+                        TactileMicroTag(text: "\(filteredHFModels.count) REPOS", palette: palette)
                     }
-                    .padding(8)
                 }
-                .tactileWell(palette, cornerRadius: 18)
+
+                if controller.catalogSourceMode == .basertCatalog {
+                    baseRTCatalogBrowser
+                } else {
+                    huggingFaceHubBrowser
+                }
             }
             .padding(14)
             .frame(maxHeight: .infinity)
             .tactileCard(palette, cornerRadius: 20)
         }
+    }
+
+    // MARK: BaseRT Curated Catalog View
+
+    private var baseRTCatalogBrowser: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 10) {
+                HStack(spacing: 6) {
+                    Image(systemName: "magnifyingglass").foregroundStyle(palette.inkMuted)
+                    TextField("Search BaseRT catalog (Qwen, Gemma, Llama, Q4…)", text: $searchText)
+                        .textFieldStyle(.plain)
+                        .font(.system(size: 12))
+                    if !searchText.isEmpty {
+                        Button {
+                            searchText = ""
+                        } label: {
+                            Image(systemName: "xmark.circle.fill")
+                                .font(.system(size: 11))
+                                .foregroundStyle(palette.inkMuted)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+                .padding(.horizontal, 12)
+                .frame(width: 290, height: 32)
+                .tactileWellPill(palette)
+
+                Picker("Family", selection: $selectedFamily) {
+                    ForEach(families, id: \.self) { fam in Text(fam).tag(fam) }
+                }
+                .labelsHidden()
+                .frame(width: 118)
+
+                Toggle("Metal-ready", isOn: $onlyMetalCompatible).toggleStyle(.checkbox).font(.caption)
+                Toggle("Hide drafters", isOn: $hideSpeculators).toggleStyle(.checkbox).font(.caption)
+
+                Spacer()
+            }
+
+            ScrollView {
+                LazyVStack(spacing: 8) {
+                    if filteredCatalog.isEmpty {
+                        Text(controller.isLoadingCatalog ? "Loading BaseRT catalog…" : "No BaseRT catalog entries match the current filters.")
+                            .font(.caption)
+                            .foregroundStyle(palette.inkSecondary)
+                            .padding(.vertical, 20)
+                    } else {
+                        ForEach(filteredCatalog) { entry in
+                            baseRTCatalogRow(entry)
+                        }
+                    }
+                }
+                .padding(8)
+            }
+            .tactileWell(palette, cornerRadius: 18)
+        }
+    }
+
+    private func baseRTCatalogRow(_ entry: CatalogEntry) -> some View {
+        HStack(spacing: 10) {
+            VStack(alignment: .leading, spacing: 3) {
+                HStack(spacing: 6) {
+                    TactileCopyableModelName(
+                        displayText: entry.modelID,
+                        copyValue: entry.modelID,
+                        palette: palette,
+                        font: .caption.weight(.semibold)
+                    ) { copied in
+                        controller.copyModelName(copied)
+                    }
+                    if let quant = entry.quant {
+                        Button {
+                            controller.copyModelName(entry.serveSpecifier)
+                        } label: {
+                            TactileMicroTag(text: quant, palette: palette)
+                        }
+                        .buttonStyle(.plain)
+                        .help("Click to copy \(entry.serveSpecifier)")
+                    }
+                    if entry.isCUDAOnly {
+                        TactileMicroTag(text: "CUDA ONLY", palette: palette, dotColor: palette.coral)
+                    }
+                    if entry.downloaded {
+                        TactileMicroTag(text: "INSTALLED", palette: palette, dotColor: palette.emerald)
+                    }
+                }
+                Text("\(entry.inferredRuntime) · \(entry.arch ?? "unknown") · \(entry.file ?? "")")
+                    .font(.caption2)
+                    .foregroundStyle(palette.inkSecondary)
+                    .lineLimit(1)
+            }
+            Spacer()
+            fitTag(sizeGB: entry.sizeGigabytes)
+            Text(Formatters.byteSize(entry.size))
+                .font(.caption.monospacedDigit())
+                .frame(width: 64, alignment: .trailing)
+
+            let spec = entry.serveSpecifier
+            let isEntryLive = controller.state.isRunning
+                && (controller.activeConfig.model == spec || controller.props?.activeModelName == entry.modelID)
+            let isEntryPulling: String? = {
+                guard controller.activeConfig.model == spec else { return nil }
+                if case .pulling(let p) = controller.state {
+                    return p.percent.map { String(format: "Pulling %.0f%%", $0) } ?? "Pulling…"
+                }
+                if case .starting = controller.state { return "Loading…" }
+                return nil
+            }()
+
+            Button(isEntryPulling ?? (isEntryLive ? "Running" : (entry.downloaded ? "Serve" : "Pull & Serve"))) {
+                controller.selectModel(spec, runtimeOverride: .auto, autoStartOrRestart: true)
+            }
+            .buttonStyle(.plain)
+            .font(.caption.weight(.semibold))
+            .foregroundStyle((entry.downloaded || isEntryLive || isEntryPulling != nil) ? palette.obsidianFg : palette.ink)
+            .padding(.horizontal, 12)
+            .padding(.vertical, 6)
+            .background {
+                if isEntryPulling != nil {
+                    Capsule().fill(palette.coral)
+                } else if entry.downloaded || isEntryLive {
+                    Capsule().fill(palette.obsidianGradient)
+                } else {
+                    Capsule()
+                        .fill(palette.raisedGradient)
+                        .overlay(Capsule().stroke(palette.bevelGradient, lineWidth: 0.8))
+                }
+            }
+            .disabled(entry.isCUDAOnly || isEntryLive || controller.state.isBusyTransition)
+            .opacity(entry.isCUDAOnly ? 0.4 : 1)
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 8)
+        .tactileRaised(palette, cornerRadius: 16)
+    }
+
+    // MARK: Live Hugging Face Hub Browser (MLX & GGUF)
+
+    private var huggingFaceHubBrowser: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 10) {
+                HStack(spacing: 6) {
+                    Image(systemName: "magnifyingglass").foregroundStyle(palette.inkMuted)
+                    TextField("Search Hugging Face (Qwen3, Gemma 4, Llama, DeepSeek, Unsloth…)", text: $controller.hfSearchQuery)
+                        .textFieldStyle(.plain)
+                        .font(.system(size: 12))
+                        .onSubmit {
+                            controller.searchHuggingFace(debounceMilliseconds: 0)
+                        }
+                        .onChange(of: controller.hfSearchQuery) { _, _ in
+                            controller.searchHuggingFace(debounceMilliseconds: 320)
+                        }
+                    if !controller.hfSearchQuery.isEmpty {
+                        Button {
+                            controller.searchHuggingFace(query: "", debounceMilliseconds: 0)
+                        } label: {
+                            Image(systemName: "xmark.circle.fill")
+                                .font(.system(size: 11))
+                                .foregroundStyle(palette.inkMuted)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+                .padding(.horizontal, 12)
+                .frame(minWidth: 280, maxWidth: 380)
+                .frame(height: 32)
+                .tactileWellPill(palette)
+
+                TactileSegmentedControl(
+                    options: HFRuntimeFilter.allCases,
+                    selection: Binding(
+                        get: { controller.hfFilter },
+                        set: { controller.searchHuggingFace(filter: $0, debounceMilliseconds: 0) }
+                    ),
+                    palette: palette,
+                    horizontalPadding: 10,
+                    verticalPadding: 4
+                ) { $0.rawValue }
+
+                Button {
+                    controller.searchHuggingFace(debounceMilliseconds: 0)
+                } label: {
+                    HStack(spacing: 4) {
+                        if controller.isSearchingHF {
+                            ProgressView().controlSize(.mini)
+                        } else {
+                            Image(systemName: "arrow.clockwise")
+                        }
+                        Text("Search")
+                    }
+                    .font(.caption.weight(.semibold))
+                    .padding(.horizontal, 11)
+                    .padding(.vertical, 6)
+                    .tactileRaised(palette, cornerRadius: 999)
+                }
+                .buttonStyle(.plain)
+                .disabled(controller.isSearchingHF)
+
+                Spacer()
+            }
+
+            if let hfErr = controller.hfSearchError {
+                HStack(spacing: 8) {
+                    Image(systemName: "wifi.exclamationmark")
+                        .foregroundStyle(palette.coral)
+                    Text(hfErr)
+                        .font(.caption)
+                    Spacer()
+                    Button("Retry") {
+                        controller.searchHuggingFace(debounceMilliseconds: 0)
+                    }
+                    .buttonStyle(.plain)
+                    .font(.caption.weight(.semibold))
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 4)
+                    .tactileRaised(palette, cornerRadius: 999)
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 8)
+                .tactileWell(palette, cornerRadius: 12)
+            }
+
+            ScrollView {
+                LazyVStack(spacing: 8) {
+                    if filteredHFModels.isEmpty {
+                        Text(controller.isSearchingHF
+                             ? "Searching Hugging Face Hub…"
+                             : "No MLX or GGUF models matched '\(controller.hfSearchQuery)'.")
+                            .font(.caption)
+                            .foregroundStyle(palette.inkSecondary)
+                            .padding(.vertical, 20)
+                    } else {
+                        ForEach(filteredHFModels) { model in
+                            hfModelRow(model)
+                        }
+                    }
+                }
+                .padding(8)
+            }
+            .tactileWell(palette, cornerRadius: 18)
+        }
+        .onAppear {
+            if controller.hfModels.isEmpty && !controller.isSearchingHF {
+                controller.searchHuggingFace(debounceMilliseconds: 0)
+            }
+        }
+    }
+
+    private func hfModelRow(_ model: HFHubModel) -> some View {
+        let detail = controller.hfRepoDetails[model.id]
+        let isLoadingDetail = controller.loadingHFRepoIDs.contains(model.id)
+        let selectedQuant = controller.selectedHFQuantByRepo[model.id] ?? detail?.recommendedQuantTag
+        let selectedVariant = detail?.ggufVariants.first(where: { $0.quantTag == selectedQuant })
+        let effectiveBytes: Int64? = {
+            if model.isGGUF {
+                return selectedVariant?.totalBytes
+            }
+            if let total = detail?.totalWeightBytes, total > 0 {
+                return total
+            }
+            return nil
+        }()
+        let spec = controller.resolvedHFServeSpecifier(for: model)
+        let isLive = controller.state.isRunning
+            && (controller.activeConfig.model == spec || controller.activeConfig.model == model.id || controller.props?.activeModelName == model.id)
+        let pullingStatus: String? = {
+            guard controller.activeConfig.model == spec || controller.activeConfig.model == model.id else { return nil }
+            if case .pulling(let p) = controller.state {
+                return p.percent.map { String(format: "Pulling %.0f%%", $0) } ?? "Pulling…"
+            }
+            if case .starting = controller.state { return "Loading…" }
+            return nil
+        }()
+
+        return HStack(spacing: 10) {
+            VStack(alignment: .leading, spacing: 3) {
+                HStack(spacing: 6) {
+                    TactileCopyableModelName(
+                        displayText: model.id,
+                        copyValue: model.id,
+                        palette: palette,
+                        font: .caption.weight(.semibold)
+                    ) { copied in
+                        controller.copyModelName(copied)
+                    }
+                    TactileMicroTag(
+                        text: model.runtimeBadge,
+                        palette: palette,
+                        dotColor: model.inferredRuntime == .mlx ? palette.emerald : palette.chartBlue
+                    )
+                    if model.isGated {
+                        TactileMicroTag(text: "GATED", palette: palette, dotColor: palette.amber)
+                    }
+                }
+                HStack(spacing: 8) {
+                    Text("↓ \(Formatters.compactCount(model.downloads)) downloads · ♥ \(Formatters.compactCount(model.likes))")
+                        .font(.caption2)
+                        .foregroundStyle(palette.inkSecondary)
+                    if let pipe = model.pipelineTag, !pipe.isEmpty {
+                        Text("· \(pipe)")
+                            .font(.caption2)
+                            .foregroundStyle(palette.inkMuted)
+                    }
+                }
+            }
+
+            Spacer(minLength: 6)
+
+            // GGUF Quantization Picker (or lazy loader button)
+            if model.isGGUF {
+                if let variants = detail?.ggufVariants, !variants.isEmpty {
+                    Picker(
+                        "Quant",
+                        selection: Binding(
+                            get: { selectedQuant ?? variants[0].quantTag },
+                            set: { controller.selectedHFQuantByRepo[model.id] = $0 }
+                        )
+                    ) {
+                        ForEach(variants) { v in
+                            Text(v.menuLabel).tag(v.quantTag)
+                        }
+                    }
+                    .labelsHidden()
+                    .controlSize(.small)
+                    .frame(width: 172)
+                } else if isLoadingDetail {
+                    ProgressView().controlSize(.mini)
+                        .frame(width: 24)
+                } else {
+                    Button("Quants…") {
+                        controller.loadHFRepoDetailIfNeeded(for: model)
+                    }
+                    .buttonStyle(.plain)
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(palette.inkSecondary)
+                    .padding(.horizontal, 9)
+                    .padding(.vertical, 4)
+                    .tactileRaised(palette, cornerRadius: 999)
+                }
+            } else if detail == nil && !isLoadingDetail {
+                Button("Size") {
+                    controller.loadHFRepoDetailIfNeeded(for: model)
+                }
+                .buttonStyle(.plain)
+                .font(.caption2)
+                .foregroundStyle(palette.inkMuted)
+                .padding(.horizontal, 8)
+                .padding(.vertical, 4)
+                .tactileRaised(palette, cornerRadius: 999)
+            }
+
+            if let bytes = effectiveBytes, bytes > 0 {
+                fitTag(sizeGB: Double(bytes) / 1_073_741_824.0)
+                Text(Formatters.byteSize(bytes))
+                    .font(.caption.monospacedDigit())
+                    .frame(width: 60, alignment: .trailing)
+            }
+
+            Button {
+                if let url = URL(string: "https://huggingface.co/\(model.id)") {
+                    NSWorkspace.shared.open(url)
+                }
+            } label: {
+                Image(systemName: "arrow.up.right")
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundStyle(palette.inkSecondary)
+                    .frame(width: 26, height: 26)
+                    .tactileRaised(palette, cornerRadius: 13)
+            }
+            .buttonStyle(.plain)
+            .help("Open \(model.id) on huggingface.co")
+
+            Button(pullingStatus ?? (isLive ? "Running" : "Pull & Serve")) {
+                controller.pullAndServeHFModel(model)
+            }
+            .buttonStyle(.plain)
+            .font(.caption.weight(.semibold))
+            .foregroundStyle((isLive || pullingStatus != nil) ? palette.obsidianFg : palette.ink)
+            .padding(.horizontal, 12)
+            .padding(.vertical, 6)
+            .background {
+                if pullingStatus != nil {
+                    Capsule().fill(palette.coral)
+                } else if isLive {
+                    Capsule().fill(palette.obsidianGradient)
+                } else {
+                    Capsule()
+                        .fill(palette.raisedGradient)
+                        .overlay(Capsule().stroke(palette.bevelGradient, lineWidth: 0.8))
+                }
+            }
+            .disabled(isLive || controller.state.isBusyTransition)
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 8)
+        .tactileRaised(palette, cornerRadius: 16)
     }
 
     private func fitTag(sizeGB: Double) -> some View {
@@ -1265,19 +1922,34 @@ private struct LocalFoldersTab: View {
             .tactileCard(palette, cornerRadius: 20)
 
             VStack(alignment: .leading, spacing: 10) {
+                let q = controller.studioSearchQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                let visibleLocalModels = controller.localModels.filter { m in
+                    q.isEmpty || "\(m.displayName) \(m.path) \(m.runtime)".lowercased().contains(q)
+                }
+
                 HStack {
-                    Text("Discovered Local Models (\(controller.localModels.count))")
+                    Text("Discovered Local Models (\(visibleLocalModels.count))")
                         .font(.subheadline.weight(.bold))
                     Spacer()
                 }
 
                 ScrollView {
                     LazyVStack(spacing: 8) {
-                        ForEach(controller.localModels) { model in
+                        ForEach(visibleLocalModels) { model in
+                            let isLive = controller.state.isRunning && controller.activeConfig.model == model.path
+                            let isBusy = controller.state.isBusyTransition && controller.activeConfig.model == model.path
+
                             HStack(spacing: 10) {
                                 TactileMicroTag(text: model.runtime, palette: palette, isObsidian: model.runtime == "basert")
                                 VStack(alignment: .leading, spacing: 2) {
-                                    Text(model.displayName).font(.caption.weight(.semibold))
+                                    TactileCopyableModelName(
+                                        displayText: model.displayName,
+                                        copyValue: model.displayName,
+                                        palette: palette,
+                                        font: .caption.weight(.semibold)
+                                    ) { copied in
+                                        controller.copyModelName(copied)
+                                    }
                                     Text(model.path)
                                         .font(.caption2.monospaced())
                                         .foregroundStyle(palette.inkSecondary)
@@ -1291,9 +1963,12 @@ private struct LocalFoldersTab: View {
                                 actionPill("Reveal", icon: "finder") {
                                     controller.revealInFinder(path: model.path)
                                 }
-                                TactileObsidianPillButton(title: "Serve", palette: palette) {
-                                    let rt = RuntimeChoice(rawValue: model.runtime) ?? .auto
-                                    controller.selectModel(model.path, runtimeOverride: rt, autoStartOrRestart: true)
+                                TactileObsidianPillButton(
+                                    title: isLive ? "Running" : (isBusy ? "Starting…" : "Serve"),
+                                    palette: palette,
+                                    isDisabled: isLive || controller.state.isBusyTransition
+                                ) {
+                                    controller.selectModel(model.path, runtimeOverride: .auto, autoStartOrRestart: true)
                                 }
                             }
                             .padding(.horizontal, 12)

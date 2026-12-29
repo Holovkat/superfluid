@@ -201,6 +201,7 @@ final class SuperfluidMenuBarTests: XCTestCase {
             "--park"
         ])
 
+        config.model = "mlx-community/Qwen3-4B-4bit"
         config.maxContext = "65536"
         config.pressureHigh = 80
         config.osPressure = false
@@ -418,5 +419,176 @@ final class SuperfluidMenuBarTests: XCTestCase {
         settings.appearanceMode = .system
         try SettingsStore.save(settings, to: tempURL)
         XCTAssertEqual(SettingsStore.load(from: tempURL).appearanceMode, .system)
+    }
+
+    func testLlamaCppAndMLXModelsOmitBaseRTOnlyFlagsAndHealStaleRuntime() {
+        // 1. Stale `llamacpp` runtime on a BaseRT Hub model (`Inkling-2-Mini`) heals to `.auto`.
+        let poisonedInkling = ServerConfig(
+            model: "basecompute/Inkling-2-Mini:default-bf16",
+            maxBatch: 4,
+            speculate: .auto,
+            kvBits: .q8,
+            runtime: .llamacpp
+        )
+        let normalizedInkling = poisonedInkling.normalized()
+        XCTAssertEqual(normalizedInkling.runtime, .auto)
+        let inklingArgs = CLIArgumentBuilder.buildServeArguments(for: poisonedInkling)
+        XCTAssertFalse(inklingArgs.contains("llamacpp"))
+        XCTAssertTrue(inklingArgs.contains("--kv-bits"), "BaseRT models may receive --kv-bits")
+
+        // 2. Local `.gguf` (`llamacpp`) omits `--kv-bits` and degrades `--park-lossy` / `mtp-head` so exit-code-2 never happens.
+        let ggufConfig = ServerConfig(
+            model: "/Volumes/Extreme SSD/models/Inkling-2-Mini-Q4_K_M.gguf",
+            maxBatch: 2,
+            speculate: .mtpHead,
+            kvBits: .q8,
+            runtime: .auto,
+            parkLossy: true
+        )
+        let ggufArgs = CLIArgumentBuilder.buildServeArguments(for: ggufConfig)
+        XCTAssertFalse(ggufArgs.contains("--kv-bits"), "llamacpp rejects --kv-bits with exit code 2")
+        XCTAssertFalse(ggufArgs.contains("--park-lossy"), "llamacpp rejects --park-lossy")
+        XCTAssertTrue(ggufArgs.contains("--park"))
+        XCTAssertTrue(ggufArgs.contains("prompt-lookup"))
+        XCTAssertFalse(ggufArgs.contains("mtp-head"))
+
+        // 3. MLX repo omits `--kv-bits`.
+        let mlxConfig = ServerConfig(
+            model: "mlx-community/gemma-4-12B-4bit",
+            kvBits: .q8,
+            runtime: .basert // stale mismatch should also heal to `.auto`
+        )
+        XCTAssertEqual(mlxConfig.normalized().runtime, .auto)
+        let mlxArgs = CLIArgumentBuilder.buildServeArguments(for: mlxConfig)
+        XCTAssertFalse(mlxArgs.contains("--kv-bits"))
+
+        // 4. Explicit `--runtime mlx` on a generic HF repo slug without "mlx" in its name is preserved.
+        let genericHFMLX = ServerConfig(
+            model: "dwightf/gemma-3-4b-it-4bit",
+            runtime: .mlx
+        )
+        XCTAssertEqual(genericHFMLX.normalized().runtime, .mlx)
+        let genericArgs = CLIArgumentBuilder.buildServeArguments(for: genericHFMLX)
+        XCTAssertTrue(genericArgs.contains("--runtime"))
+        XCTAssertTrue(genericArgs.contains("mlx"))
+        XCTAssertFalse(genericArgs.contains("--kv-bits"))
+    }
+
+    func testOrphanPullLockWithNullFieldsDoesNotBreakCatalogParsing() throws {
+        // Exact JSON shape emitted by `superfluid models --json` when `~/.superfluid/pulls/*.lock`
+        // exists from an aborted pull with `"id_guessed": true` and `null` metadata fields.
+        let json = """
+        {
+          "schema": 1,
+          "downloaded": [
+            {
+              "id": "basecompute/Inkling-2-Mini:default-bf16",
+              "served_name": "basecompute/Inkling-2-Mini",
+              "runtime": null,
+              "path": null,
+              "size": null,
+              "pulled_at": null,
+              "exists": null,
+              "id_guessed": true
+            },
+            {
+              "id": "basecompute/Qwen4-35B-A3B:default-q4",
+              "served_name": "basecompute/Qwen4-35B-A3B",
+              "runtime": "basert",
+              "path": "/Volumes/Extreme SSD/3 Resources/LLLM/basecompute/basecompute/Qwen4-35B-A3B/default-q4/model.base",
+              "size": 34920851456,
+              "pulled_at": 1798497860,
+              "exists": true
+            }
+          ],
+          "catalog_updated": "2026-12-28",
+          "catalog": [
+            {
+              "id": "basecompute/Inkling-2-Mini",
+              "hf_repo": "basecompute/Inkling-2-Mini",
+              "file": "Inkling-2-Mini.base",
+              "arch": "inkling2_loop",
+              "quant": "default-bf16",
+              "size": 19540492288,
+              "backend": "metal",
+              "downloaded": false
+            }
+          ]
+        }
+        """
+
+        let parsed = try ModelsCatalogParser.parse(Data(json.utf8))
+        // The 0-byte orphan lock entry is filtered from `downloaded`, while valid downloads and all catalog items survive.
+        XCTAssertEqual(parsed.downloaded.count, 1)
+        XCTAssertEqual(parsed.downloaded[0].id, "basecompute/Qwen4-35B-A3B:default-q4")
+        XCTAssertEqual(parsed.catalog.count, 1)
+        XCTAssertEqual(parsed.catalog[0].modelID, "basecompute/Inkling-2-Mini")
+    }
+
+    func testHuggingFaceHubSearchAndGGUFVariantParsing() throws {
+        let searchJSON = """
+        [
+          {
+            "id": "unsloth/Qwen3.8-27B-GGUF",
+            "likes": 6276,
+            "private": false,
+            "downloads": 8092831,
+            "tags": ["gguf", "qwen", "conversational"],
+            "pipeline_tag": "text-generation",
+            "gated": false
+          },
+          {
+            "id": "dwightf/gemma-4-12b-it-4bit",
+            "likes": 412,
+            "private": false,
+            "downloads": 154200,
+            "tags": ["mlx", "safetensors"],
+            "library_name": "mlx",
+            "gated": "auto"
+          },
+          {
+            "id": "meta-llama/Llama-3.1-8B",
+            "likes": 5000,
+            "private": false,
+            "downloads": 9000000,
+            "tags": ["pytorch", "transformers"],
+            "gated": "manual"
+          }
+        ]
+        """
+
+        let models = try HuggingFaceHubParser.parseSearchModels(Data(searchJSON.utf8))
+        // Raw PyTorch repo is excluded; GGUF and MLX repos decode cleanly including string `"gated": "auto"`.
+        XCTAssertEqual(models.count, 2)
+        XCTAssertEqual(models[0].id, "unsloth/Qwen3.8-27B-GGUF")
+        XCTAssertEqual(models[0].inferredRuntime, .llamacpp)
+        XCTAssertFalse(models[0].isGated)
+
+        XCTAssertEqual(models[1].id, "dwightf/gemma-4-12b-it-4bit")
+        XCTAssertEqual(models[1].inferredRuntime, .mlx)
+        XCTAssertTrue(models[1].isGated)
+
+        let repoDetailJSON = """
+        {
+          "id": "unsloth/Qwen3-30B-A3B-GGUF",
+          "siblings": [
+            { "rfilename": ".gitattributes", "size": 1519 },
+            { "rfilename": "mmproj-F16.gguf", "size": 850000000 },
+            { "rfilename": "Qwen3-30B-A3B-IQ4_XS.gguf", "size": 16400000000 },
+            { "rfilename": "Qwen3-30B-A3B-Q4_K_M.gguf", "size": 18500000000 },
+            { "rfilename": "UD-Q8_K_XL/Qwen3-30B-A3B-UD-Q8_K_XL-00001-of-00002.gguf", "size": 19000000000 },
+            { "rfilename": "UD-Q8_K_XL/Qwen3-30B-A3B-UD-Q8_K_XL-00002-of-00002.gguf", "size": 17000000000 }
+          ]
+        }
+        """
+
+        let detail = try HuggingFaceHubParser.parseRepoDetail(Data(repoDetailJSON.utf8), repoID: "unsloth/Qwen3-30B-A3B-GGUF")
+        XCTAssertEqual(detail.ggufVariants.count, 3, "mmproj skipped and 2-part Q8 shard merged into 1 quant")
+        XCTAssertEqual(detail.recommendedQuantTag, "Q4_K_M")
+
+        let q8 = try XCTUnwrap(detail.ggufVariants.first(where: { $0.quantTag == "UD-Q8_K_XL" }))
+        XCTAssertEqual(q8.shardCount, 2)
+        XCTAssertEqual(q8.totalBytes, 36_000_000_000)
+        XCTAssertEqual(q8.primaryFile, "UD-Q8_K_XL/Qwen3-30B-A3B-UD-Q8_K_XL-00001-of-00002.gguf")
     }
 }

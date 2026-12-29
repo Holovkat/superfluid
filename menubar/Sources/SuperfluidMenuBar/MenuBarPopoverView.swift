@@ -55,11 +55,40 @@ struct MenuBarPopoverView: View {
                 inlineParametersSection
             }
 
-            if let err = controller.actionError {
-                Text(err)
-                    .font(.caption2)
-                    .foregroundStyle(palette.coral)
-                    .lineLimit(2)
+            if let prompt = controller.pendingRuntimeInstallPrompt {
+                HStack(spacing: 8) {
+                    Circle().fill(palette.coral).frame(width: 6, height: 6)
+                    Text("Install `\(prompt.runtimeID)` runtime?")
+                        .font(.caption.weight(.semibold))
+                    Spacer()
+                    if controller.installingRuntimeID != nil {
+                        ProgressView().controlSize(.mini)
+                    } else {
+                        Button("Install & Serve") {
+                            controller.installRuntime(prompt.runtimeID, thenServeModel: prompt.modelSpecifier)
+                        }
+                        .buttonStyle(.plain)
+                        .font(.caption.weight(.bold))
+                        .foregroundStyle(palette.coral)
+                    }
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 7)
+                .tactileWell(palette, cornerRadius: 12)
+            } else if let err = controller.actionError {
+                HStack(spacing: 6) {
+                    Text(err)
+                        .font(.caption2)
+                        .foregroundStyle(palette.coral)
+                        .lineLimit(2)
+                    Spacer(minLength: 4)
+                    Button("✕") {
+                        controller.dismissErrorBanner()
+                    }
+                    .buttonStyle(.plain)
+                    .font(.caption2.weight(.bold))
+                    .foregroundStyle(palette.inkMuted)
+                }
             }
 
             bottomActionRow
@@ -135,23 +164,30 @@ struct MenuBarPopoverView: View {
             Spacer(minLength: 8)
 
             VStack(alignment: .trailing, spacing: 5) {
-                Button {
-                    controller.toggleOverlay(.modelPicker)
-                } label: {
-                    HStack(spacing: 4) {
-                        Text(shortModelTitle)
-                            .font(.system(size: 14, weight: .semibold))
-                            .foregroundStyle(palette.ink)
-                            .lineLimit(1)
-                            .truncationMode(.middle)
+                HStack(spacing: 6) {
+                    TactileCopyableModelName(
+                        displayText: shortModelTitle,
+                        copyValue: controller.activeModelCopyName,
+                        palette: palette,
+                        font: .system(size: 14, weight: .semibold)
+                    ) { copied in
+                        controller.copyModelName(copied)
+                    }
+
+                    Button {
+                        controller.toggleOverlay(.modelPicker)
+                    } label: {
                         Image(systemName: "chevron.down")
                             .font(.system(size: 8.5, weight: .bold))
                             .foregroundStyle(palette.coral)
+                            .frame(width: 22, height: 22)
+                            .tactileRaised(palette, cornerRadius: 11)
+                            .contentShape(Circle())
                     }
-                    .background(PopoverAnchorView(controller: controller, slot: .modelPicker))
-                    .contentShape(Rectangle())
+                    .buttonStyle(.plain)
+                    .help("Switch model")
                 }
-                .buttonStyle(.plain)
+                .background(PopoverAnchorView(controller: controller, slot: .modelPicker))
 
                 Text(controller.activeRuntimeSummary)
                     .font(.system(size: 10.5, design: .monospaced))
@@ -619,14 +655,29 @@ struct MenuBarPopoverView: View {
     }
 
     private var heroReadoutCaption: String {
-        if case .running(let adopted, let pid) = controller.state, let pid {
-            return adopted ? "DECODE RATE · ADOPTED PID \(pid)" : "DECODE RATE · PID \(pid)"
+        switch controller.state {
+        case .running(let adopted, let pid):
+            if let pid {
+                return adopted ? "DECODE RATE · ADOPTED PID \(pid)" : "DECODE RATE · PID \(pid)"
+            }
+            return "SERVER RUNNING"
+        case .pulling:
+            return "DOWNLOADING WEIGHTS"
+        case .starting:
+            return "LOADING INTO METAL"
+        case .draining:
+            return "DRAINING REQUESTS"
+        case .failed:
+            return "LAUNCH FAILED"
+        case .stopped:
+            return "SERVER STOPPED"
         }
-        return controller.state.statusTitle.uppercased()
     }
 
     private var shortModelTitle: String {
-        let name = controller.activeModelDisplayName
+        let name = controller.activeModelCopyName.isEmpty
+            ? controller.activeModelDisplayName
+            : controller.activeModelCopyName
         if let slash = name.lastIndex(of: "/") {
             return String(name[name.index(after: slash)...])
         }
@@ -940,44 +991,62 @@ struct ModelPickerPopover: View {
     }
 
     private func modelRow(specifier: String, title: String, detail: String) -> some View {
-        let isSelected = controller.draftConfig.model == specifier
-            || controller.activeModelDisplayName == title
-        return Button {
-            controller.selectModel(specifier, autoStartOrRestart: false)
-            controller.closeOverlay(.modelPicker)
-        } label: {
-            HStack(spacing: 8) {
-                Circle()
-                    .fill(isSelected ? AnyShapeStyle(palette.obsidianGradient) : AnyShapeStyle(palette.well))
-                    .frame(width: 18, height: 18)
-                    .overlay {
-                        if isSelected {
-                            Image(systemName: "checkmark")
-                                .font(.system(size: 9, weight: .bold))
-                                .foregroundStyle(palette.obsidianFg)
+        let isLive = controller.state.isRunning
+            && (controller.activeConfig.model == specifier || controller.props?.activeModelName == title)
+        let isSelected = controller.state.isRunning
+            ? isLive
+            : (controller.draftConfig.model == specifier || controller.draftConfig.model.split(separator: ":").first.map(String.init) == title)
+        return HStack(spacing: 8) {
+            Button {
+                controller.closeOverlay(.modelPicker)
+                controller.selectModel(specifier, runtimeOverride: .auto, autoStartOrRestart: true)
+            } label: {
+                HStack(spacing: 8) {
+                    Circle()
+                        .fill(isSelected ? AnyShapeStyle(palette.obsidianGradient) : AnyShapeStyle(palette.well))
+                        .frame(width: 18, height: 18)
+                        .overlay {
+                            if isSelected {
+                                Image(systemName: "checkmark")
+                                    .font(.system(size: 9, weight: .bold))
+                                    .foregroundStyle(palette.obsidianFg)
+                            }
                         }
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text(title)
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(palette.ink)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                        Text(detail)
+                            .font(.system(size: 9.5, design: .monospaced))
+                            .foregroundStyle(palette.inkSecondary)
                     }
-                VStack(alignment: .leading, spacing: 1) {
-                    Text(title)
-                        .font(.caption.weight(.medium))
-                        .foregroundStyle(palette.ink)
-                        .lineLimit(1)
-                        .truncationMode(.middle)
-                    Text(detail)
-                        .font(.system(size: 9.5, design: .monospaced))
-                        .foregroundStyle(palette.inkSecondary)
+                    Spacer(minLength: 4)
+                    if isSelected {
+                        Circle().fill(palette.coral).frame(width: 5.5, height: 5.5)
+                    }
                 }
-                Spacer(minLength: 4)
-                if isSelected {
-                    Circle().fill(palette.coral).frame(width: 5.5, height: 5.5)
-                }
+                .contentShape(Rectangle())
             }
-            .padding(.horizontal, 10)
-            .padding(.vertical, 6)
-            .tactileRaised(palette, cornerRadius: 12)
-            .contentShape(Rectangle())
+            .buttonStyle(.plain)
+
+            Button {
+                controller.copyModelName(title)
+            } label: {
+                let isCopied = controller.copiedModelName == title
+                Image(systemName: isCopied ? "checkmark" : "doc.on.doc")
+                    .font(.system(size: 9.5, weight: .semibold))
+                    .foregroundStyle(isCopied ? palette.emerald : palette.inkMuted)
+                    .frame(width: 22, height: 22)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .help("Copy \(title)")
         }
-        .buttonStyle(.plain)
+        .padding(.horizontal, 10)
+        .padding(.vertical, 6)
+        .tactileRaised(palette, cornerRadius: 12)
     }
 }
 
@@ -1004,6 +1073,9 @@ struct LogsPopover: View {
                 controller.openDesignShowcase()
             }
             Divider().overlay(palette.divider).padding(.vertical, 3)
+            actionRow("Copy Model Name", icon: "text.badge.checkmark") {
+                controller.copyModelName(controller.activeModelCopyName)
+            }
             actionRow("Copy OpenAI Base URL (/v1)", icon: "doc.on.doc") {
                 controller.copyOpenAIBaseURL()
             }

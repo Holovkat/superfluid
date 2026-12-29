@@ -45,6 +45,105 @@ public struct SuperfluidHTTPClient: Sendable {
     }
 }
 
+// MARK: - Hugging Face Hub Public Search Client
+
+public struct HuggingFaceHubClient: Sendable {
+    private let session: URLSession
+    private let endpointBase: String
+
+    public init(timeoutSeconds: TimeInterval = 12, endpointBase: String = "https://huggingface.co") {
+        let config = URLSessionConfiguration.ephemeral
+        config.timeoutIntervalForRequest = timeoutSeconds
+        config.timeoutIntervalForResource = timeoutSeconds * 2
+        self.session = URLSession(configuration: config)
+        self.endpointBase = endpointBase.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+    }
+
+    public func searchModels(
+        query: String,
+        filter: HFRuntimeFilter,
+        limit: Int = 30
+    ) async throws -> [HFHubModel] {
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        switch filter {
+        case .mlx:
+            return try await fetchFilteredModels(query: trimmed, hfFilterTag: "mlx", limit: limit)
+        case .gguf:
+            return try await fetchFilteredModels(query: trimmed, hfFilterTag: "gguf", limit: limit)
+        case .all:
+            let perKind = max(15, limit / 2 + 5)
+            async let mlxModels = fetchFilteredModels(query: trimmed, hfFilterTag: "mlx", limit: perKind)
+            async let ggufModels = fetchFilteredModels(query: trimmed, hfFilterTag: "gguf", limit: perKind)
+            let (m, g) = try await (mlxModels, ggufModels)
+            var seen = Set<String>()
+            var combined: [HFHubModel] = []
+            for item in (m + g) where seen.insert(item.id).inserted {
+                combined.append(item)
+            }
+            combined.sort { lhs, rhs in
+                if lhs.downloads != rhs.downloads {
+                    return lhs.downloads > rhs.downloads
+                }
+                return lhs.likes > rhs.likes
+            }
+            return Array(combined.prefix(limit))
+        }
+    }
+
+    public func fetchRepoDetail(repoID: String) async throws -> HFRepoDetail {
+        let cleanID = repoID.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard var components = URLComponents(string: "\(endpointBase)/api/models/\(cleanID)") else {
+            throw URLError(.badURL)
+        }
+        components.queryItems = [URLQueryItem(name: "blobs", value: "true")]
+        guard let url = components.url else {
+            throw URLError(.badURL)
+        }
+        let data = try await performGET(url: url)
+        return try HuggingFaceHubParser.parseRepoDetail(data, repoID: cleanID)
+    }
+
+    private func fetchFilteredModels(query: String, hfFilterTag: String, limit: Int) async throws -> [HFHubModel] {
+        guard var components = URLComponents(string: "\(endpointBase)/api/models") else {
+            throw URLError(.badURL)
+        }
+        var items: [URLQueryItem] = [
+            URLQueryItem(name: "filter", value: hfFilterTag),
+            URLQueryItem(name: "sort", value: "downloads"),
+            URLQueryItem(name: "direction", value: "-1"),
+            URLQueryItem(name: "limit", value: String(limit))
+        ]
+        if !query.isEmpty {
+            items.insert(URLQueryItem(name: "search", value: query), at: 0)
+        }
+        components.queryItems = items
+        guard let url = components.url else {
+            throw URLError(.badURL)
+        }
+        let data = try await performGET(url: url)
+        return try HuggingFaceHubParser.parseSearchModels(data)
+    }
+
+    private func performGET(url: URL) async throws -> Data {
+        var request = URLRequest(url: url)
+        request.setValue("SuperfluidMenuBar/1.0", forHTTPHeaderField: "User-Agent")
+        if let token = ProcessInfo.processInfo.environment["HF_TOKEN"],
+           !token.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            request.setValue("Bearer \(token.trimmingCharacters(in: .whitespacesAndNewlines))", forHTTPHeaderField: "Authorization")
+        }
+        let (data, response) = try await session.data(for: request)
+        guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
+            let code = (response as? HTTPURLResponse)?.statusCode ?? -1
+            throw NSError(
+                domain: "HuggingFaceHubClient",
+                code: code,
+                userInfo: [NSLocalizedDescriptionKey: "Hugging Face Hub returned HTTP \(code)."]
+            )
+        }
+        return data
+    }
+}
+
 // MARK: - Persistent App Settings
 
 public enum SettingsStore {

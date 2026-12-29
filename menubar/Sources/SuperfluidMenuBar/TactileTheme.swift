@@ -513,3 +513,73 @@ struct TactileArcDial: View {
         .help("Click to toggle between KV Pool Occupancy and Unified Memory")
     }
 }
+
+// MARK: - Click-to-Copy Model Name
+
+struct TactileCopyableModelName: View {
+    let displayText: String
+    let copyValue: String
+    let palette: TactilePalette
+    var font: Font = .caption.weight(.semibold)
+    var truncationMode: Text.TruncationMode = .middle
+    let onCopy: (String) -> Void
+
+    @State private var isHovered = false
+    @State private var justCopied = false
+    @State private var resetTask: Task<Void, Never>?
+
+    var body: some View {
+        Button {
+            guard !copyValue.isEmpty else { return }
+            onCopy(copyValue)
+            resetTask?.cancel()
+            withAnimation(.easeOut(duration: 0.15)) {
+                justCopied = true
+            }
+            resetTask = Task {
+                try? await Task.sleep(for: .seconds(1.5))
+                guard !Task.isCancelled else { return }
+                await MainActor.run {
+                    withAnimation(.easeOut(duration: 0.2)) {
+                        justCopied = false
+                    }
+                }
+            }
+        } label: {
+            HStack(spacing: 5) {
+                Text(displayText)
+                    .font(font)
+                    .foregroundStyle(justCopied ? palette.emerald : (isHovered ? palette.coral : palette.ink))
+                    .lineLimit(1)
+                    .truncationMode(truncationMode)
+
+                if justCopied {
+                    HStack(spacing: 3) {
+                        Image(systemName: "checkmark")
+                            .font(.system(size: 8.5, weight: .bold))
+                        Text("COPIED")
+                            .font(.system(size: 8.5, weight: .bold, design: .monospaced))
+                    }
+                    .foregroundStyle(palette.emerald)
+                    .transition(.opacity)
+                } else if isHovered {
+                    Image(systemName: "doc.on.doc")
+                        .font(.system(size: 9.5, weight: .medium))
+                        .foregroundStyle(palette.inkSecondary)
+                        .transition(.opacity)
+                }
+            }
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .onHover { hovering in
+            withAnimation(.easeInOut(duration: 0.12)) {
+                isHovered = hovering
+            }
+        }
+        .onDisappear {
+            resetTask?.cancel()
+        }
+        .help(copyValue.isEmpty ? "" : "Click to copy \(copyValue)")
+    }
+}
