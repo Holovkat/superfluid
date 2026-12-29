@@ -1,0 +1,225 @@
+{
+  "source": {
+    "type": "reference_screenshots_and_coregraphics_sampling",
+    "identifiers": [
+      "media_1798522387576_8f193aa8.jpg (Floating Tactile Popover Card)",
+      "media_1798522489836_1ece436b.jpg (Workspace Studio 3-Column Desktop Window)"
+    ],
+    "aesthetic": "Tactile Soft-Extruded Industrial UI (Matte Porcelain Light + Anodized Graphite Dark with Obsidian & Signal Coral-Vermilion Accents)"
+  },
+  "tokens": {
+    "colors": {
+      "light": {
+        "canvas_bg": "#E6EAEE",
+        "canvas_bg_alt": "#ECEEF1",
+        "surface_extruded": "#E4E8EC",
+        "surface_raised": "#ECF0F4",
+        "surface_raised_top": "#F5F7FA",
+        "surface_raised_bottom": "#E2E7ED",
+        "surface_recessed": "#D8DDE4",
+        "surface_recessed_deep": "#D2D8E0",
+        "ink_primary": "#181A1E",
+        "ink_secondary": "#6E7683",
+        "ink_muted": "#8C94A2",
+        "obsidian_bg": "#151619",
+        "obsidian_top": "#222429",
+        "obsidian_bottom": "#0E0F12",
+        "obsidian_fg": "#F7F8FA",
+        "accent_coral": "#E5563D",
+        "accent_coral_bright": "#EB6548",
+        "accent_emerald": "#289E6A",
+        "accent_amber": "#D9822B",
+        "border_micro_tag": "rgba(24, 26, 30, 0.16)",
+        "bevel_highlight": "rgba(255, 255, 255, 0.88)",
+        "bevel_shadow": "rgba(175, 184, 197, 0.30)"
+      },
+      "dark": {
+        "canvas_bg": "#181A1E",
+        "canvas_bg_alt": "#14161A",
+        "surface_extruded": "#1F2228",
+        "surface_raised": "#262A31",
+        "surface_raised_top": "#2D323A",
+        "surface_raised_bottom": "#202329",
+        "surface_recessed": "#15171B",
+        "surface_recessed_deep": "#111317",
+        "ink_primary": "#EFF2F6",
+        "ink_secondary": "#9199A7",
+        "ink_muted": "#69717F",
+        "obsidian_bg": "#ECEFF4",
+        "obsidian_top": "#F7F9FC",
+        "obsidian_bottom": "#DFE4EC",
+        "obsidian_fg": "#14161A",
+        "accent_coral": "#F06449",
+        "accent_coral_bright": "#FF765B",
+        "accent_emerald": "#38C284",
+        "accent_amber": "#F0A04B",
+        "border_micro_tag": "rgba(239, 242, 246, 0.16)",
+        "bevel_highlight": "rgba(255, 255, 255, 0.09)",
+        "bevel_shadow": "rgba(0, 0, 0, 0.48)"
+      }
+    },
+    "typography": {
+      "font_display": "'Plus Jakarta Sans', 'DM Sans', -apple-system, BlinkMacSystemFont, sans-serif",
+      "font_body": "'DM Sans', 'Plus Jakarta Sans', -apple-system, BlinkMacSystemFont, sans-serif",
+      "font_mono": "'JetBrains Mono', ui-monospace, 'SF Mono', Menlo, monospace",
+      "scale": {
+        "hero_numeral": { "size": "48px", "weight": 300, "tracking": "-0.04em", "line_height": 1.0, "tabular_nums": true },
+        "column_hero": { "size": "38px", "weight": 700, "tracking": "-0.035em", "line_height": 1.04, "tabular_nums": true },
+        "section_heading": { "size": "24px", "weight": 700, "tracking": "-0.025em", "line_height": 1.15 },
+        "dial_readout": { "size": "26px", "weight": 600, "tracking": "-0.02em", "line_height": 1.0, "tabular_nums": true },
+        "body_primary": { "size": "13px", "weight": 500, "tracking": "-0.005em", "line_height": 1.35 },
+        "body_secondary": { "size": "12px", "weight": 400, "tracking": "0em", "line_height": 1.35 },
+        "micro_tag": { "size": "10px", "weight": 600, "tracking": "0.08em", "line_height": 1.0, "text_transform": "uppercase" }
+      }
+    },
+    "spacing": {
+      "xs": "4px",
+      "sm": "8px",
+      "md": "12px",
+      "lg": "16px",
+      "xl": "20px",
+      "xxl": "24px",
+      "column_gap": "18px",
+      "popover_padding": "22px",
+      "column_padding": "20px",
+      "rail_width": "58px"
+    },
+    "radii": {
+      "card_squircle": "28px",
+      "bento_column": "24px",
+      "recessed_well": "20px",
+      "active_tile": "14px",
+      "badge_squircle": "14px",
+      "capsule_row": "999px",
+      "pill": "999px",
+      "knob": "999px"
+    },
+    "borders": {
+      "extruded_rim_light": "1px solid rgba(255, 255, 255, 0.85)",
+      "extruded_rim_dark": "1px solid rgba(255, 255, 255, 0.08)",
+      "micro_tag_light": "1px solid rgba(24, 26, 30, 0.16)",
+      "micro_tag_dark": "1px solid rgba(239, 242, 246, 0.16)",
+      "hairline_divider": "1px solid rgba(110, 118, 131, 0.14)"
+    },
+    "shadows": {
+      "light": {
+        "extruded_card": "-10px -10px 24px rgba(255, 255, 255, 0.88), 12px 14px 28px rgba(168, 178, 193, 0.52)",
+        "raised_pill": "-5px -5px 12px rgba(255, 255, 255, 0.92), 6px 7px 14px rgba(170, 180, 194, 0.58)",
+        "raised_knob": "-4px -4px 10px rgba(255, 255, 255, 0.94), 5px 6px 12px rgba(168, 178, 192, 0.55)",
+        "recessed_well": "inset 3px 3px 7px rgba(166, 176, 190, 0.65), inset -3px -3px 7px rgba(255, 255, 255, 0.90)",
+        "recessed_deep": "inset 4px 4px 9px rgba(158, 169, 184, 0.72), inset -4px -4px 9px rgba(255, 255, 255, 0.92)",
+        "obsidian_cta": "0 8px 18px rgba(21, 22, 25, 0.28), inset 0 1px 0 rgba(255, 255, 255, 0.18)"
+      },
+      "dark": {
+        "extruded_card": "-8px -8px 20px rgba(255, 255, 255, 0.038), 12px 14px 28px rgba(0, 0, 0, 0.68)",
+        "raised_pill": "-4px -4px 10px rgba(255, 255, 255, 0.055), 6px 8px 15px rgba(0, 0, 0, 0.65)",
+        "raised_knob": "-3px -3px 8px rgba(255, 255, 255, 0.06), 5px 6px 13px rgba(0, 0, 0, 0.68)",
+        "recessed_well": "inset 3px 3px 6px rgba(0, 0, 0, 0.78), inset -2px -2px 5px rgba(255, 255, 255, 0.05)",
+        "recessed_deep": "inset 4px 4px 9px rgba(0, 0, 0, 0.84), inset -3px -3px 6px rgba(255, 255, 255, 0.045)",
+        "obsidian_cta": "0 8px 18px rgba(0, 0, 0, 0.55), inset 0 1px 0 rgba(255, 255, 255, 0.85)"
+      }
+    }
+  },
+  "layout": {
+    "popover_card": {
+      "width": "388px - 404px",
+      "radius": "28px",
+      "padding": "20px - 22px",
+      "vertical_rhythm": "16px",
+      "structure": "Top control row (recessed segmented pill + circular knobs) -> Asymmetric hero row (oversized numeral left, metadata right) -> Recessed metric/day tray -> Bottom recessed status/input capsule + circular action knob"
+    },
+    "studio_window": {
+      "min_width": "960px",
+      "ideal_width": "1080px",
+      "ideal_height": "720px",
+      "shell": "Floating left vertical icon rail (58px) + top bar (54px) + 3 equal soft-extruded Bento columns (1fr 1fr 1fr, 18px gap)",
+      "responsive_rules": {
+        "below_960px": "Collapse 3-column bento to 2-column grid with Pressure & Control column full-width below",
+        "below_680px": "Single-column stack with horizontal top rail"
+      }
+    }
+  },
+  "components": {
+    "recessed_segmented_control": {
+      "track": "Recessed pill well (radius 999px, 4px padding, dual inner shadow)",
+      "thumb": "Raised extruded pill (145deg highlight-to-body gradient, dual outer shadow, 1px specular rim)",
+      "states": {
+        "active": "High-contrast primary ink on raised pill thumb",
+        "inactive": "Secondary ink resting directly in recessed groove"
+      }
+    },
+    "extruded_bento_column": {
+      "surface": "surface_extruded with 24px radius, 20px padding, soft dual outer shadow and subtle top-left bevel",
+      "header": "Small secondary column label on left paired with outlined micro-tag pills on right"
+    },
+    "recessed_well": {
+      "surface": "surface_recessed with 18-22px radius (or 999px pill) and top-left dark + bottom-right bright inner shadows",
+      "usage": "Metric trays, inbox cards, search bars, progress grooves, schedule containers, dial interior"
+    },
+    "tactile_capsule_row": {
+      "surface": "Raised full-pill row (radius 999px, height 46-52px, padding 8px 14px) with leading circular status/check button, outlined code/size micro-tag, primary title, and trailing signal coral status dot",
+      "states": {
+        "active_or_checked": "Obsidian circular badge with crisp inverted checkmark",
+        "hover": "Slight +1px lift and brightened specular highlight"
+      }
+    },
+    "circular_knob_button": {
+      "size": "36px - 44px diameter",
+      "surface": "145deg subtle raised gradient, dual outer shadow, 1px bevel highlight",
+      "variants": ["standard (muted ink icon)", "coral_action (signal coral + glyph)", "obsidian_primary (high-contrast solid inverted core)"]
+    },
+    "obsidian_primary_pill": {
+      "surface": "High-contrast solid obsidian in Light mode (#151619) and machined alabaster in Dark mode (#ECEFF4)",
+      "usage": "Primary header CTA (Share / Restart Server), active top-rail squircle badge, LIVE micro-pill, central dial play/stop button"
+    },
+    "tactile_arc_dial": {
+      "size": "176px - 196px diameter",
+      "anatomy": "Raised circular outer bezel -> deeply recessed inner dial well -> 12 radial tick marks (4 cardinal major ticks) -> 4px signal coral-vermilion progress arc from 12 o'clock with glowing circular end cap -> centered tabular readout + tracked uppercase subtitle",
+      "interaction": "Clickable to cycle telemetry gauge mode (KV Pool vs 85% Cliff / Unified Memory %)"
+    },
+    "transport_pill_bar": {
+      "surface": "Raised horizontal pill bar housing left secondary action knob, central raised obsidian circular primary button (Start / Stop-Drain), and right secondary action knob"
+    }
+  },
+  "accessibility": {
+    "contrast_ratios": {
+      "light_primary_ink_on_surface": "13.7:1 (AAA)",
+      "light_secondary_ink_on_surface": "4.0:1 (AA Large; use primary ink for critical <=12px text)",
+      "light_obsidian_cta": "17.2:1 (AAA)",
+      "light_coral_accent_on_surface": "3.1:1 (AA UI Graphical / Large text; always pair with text label or numeric value)",
+      "dark_primary_ink_on_surface": "14.4:1 (AAA)",
+      "dark_secondary_ink_on_surface": "6.1:1 (AA)",
+      "dark_inverted_cta": "15.8:1 (AAA)",
+      "dark_coral_accent_on_surface": "5.4:1 (AA)"
+    },
+    "target_sizes": {
+      "knobs": "Minimum 34x34px (desktop) / 40x40px (primary actions)",
+      "capsule_rows": "Minimum 42px row height"
+    },
+    "focus": "Visible 2px accent_coral focus ring offset by 2px for keyboard navigation",
+    "motion": "Crisp 180-220ms spring/ease-out transitions on thumb slide and knob press; respect prefers-reduced-motion"
+  },
+  "confidence": 0.94,
+  "evidence": [
+    {
+      "kind": "measured",
+      "detail": "CoreGraphics pixel sampling of reference Screenshot 1 (popover) and Screenshot 2 (Workspace Studio): light backdrop #E6EAEE/#ECEEF1, extruded column #E4E8EC, recessed well #D8DDE4/#DADDE3, raised pill #ECF0F4, primary ink #181A1E, obsidian CTA #151619, signal coral-vermilion #E5563D/#EB6548."
+    },
+    {
+      "kind": "observed",
+      "detail": "Consistent dual-shadow directional lighting from top-left (-45deg): raised controls cast crisp white top-left highlights and cool grey-blue bottom-right shadows; recessed wells invert the lighting to create authentic machined depth."
+    },
+    {
+      "kind": "observed",
+      "detail": "Typography pairs clean neo-grotesque geometric proportions with tabular numerals and tracked uppercase 10px outlined micro-tags (THU, WK 52, SPRINT 12, 3 EVENTS)."
+    },
+    {
+      "kind": "inferred",
+      "detail": "Dark mode ('Anodized Graphite / Machined Basalt') is derived symmetrically from the measured Light mode elevation deltas: #181A1E canvas, #1F2228 extruded column, #15171B recessed well, #262A31 raised pill, inverted alabaster #ECEFF4 primary keycap, and luminous coral #F06449."
+    },
+    {
+      "kind": "inferred",
+      "detail": "Web font stack ('Plus Jakarta Sans' + 'DM Sans' + 'JetBrains Mono') selected to match the geometric humanist warmth and crisp tabular digits of the reference screenshots without relying on generic system-only stacks."
+    }
+  ]
+}

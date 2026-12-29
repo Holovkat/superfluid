@@ -1,0 +1,422 @@
+import Foundation
+import SuperfluidMenuBarCore
+import XCTest
+
+final class SuperfluidMenuBarTests: XCTestCase {
+    // MARK: - Prometheus Metrics Parser
+
+    func testPrometheusMetricsParsing() {
+        let raw = """
+        # HELP superfluid_ticks_total Scheduler ticks executed.
+        # TYPE superfluid_ticks_total counter
+        superfluid_ticks_total 404
+        superfluid_prefill_tokens_total 36909
+        superfluid_decode_tokens_total 31585
+        superfluid_warm_prefix_tokens_total 21720
+        superfluid_cold_admissions_total 11
+        superfluid_os_pressure_events_total 19
+        superfluid_pressure_evictions_total 2
+        superfluid_pressure_bytes_evicted_total 1048576
+        superfluid_parks_total{encoding="lossless"} 3
+        superfluid_spec_proposed_total 120
+        superfluid_spec_accepted_total 90
+        """
+
+        let parsed = PrometheusParser.parse(raw)
+        XCTAssertEqual(parsed.ticksTotal, 404)
+        XCTAssertEqual(parsed.prefillTokensTotal, 36909)
+        XCTAssertEqual(parsed.decodeTokensTotal, 31585)
+        XCTAssertEqual(parsed.warmPrefixTokensTotal, 21720)
+        XCTAssertEqual(parsed.coldAdmissionsTotal, 11)
+        XCTAssertEqual(parsed.osPressureEventsTotal, 19)
+        XCTAssertEqual(parsed.pressureEvictionsTotal, 2)
+        XCTAssertEqual(parsed.pressureBytesEvictedTotal, 1_048_576)
+        XCTAssertEqual(parsed.specProposedTotal, 120)
+        XCTAssertEqual(parsed.specAcceptedTotal, 90)
+        // Warm hit ratio = 21720 / (21720 + 36909) ~= 37.0465%
+        XCTAssertEqual(parsed.warmPrefixHitPercent, 37.0465, accuracy: 0.01)
+    }
+
+    // MARK: - Models JSON Parser
+
+    func testModelsCatalogJSONParsing() throws {
+        let json = """
+        {
+          "schema": 1,
+          "downloaded": [
+            {
+              "id": "basecompute/Qwen4-35B-A3B:default-q4",
+              "served_name": "basecompute/Qwen4-35B-A3B",
+              "runtime": "basert",
+              "path": "/Users/test/Library/Caches/baseRT/models/basecompute/Qwen4-35B-A3B/default-q4/model.base",
+              "size": 34920851456,
+              "pulled_at": 1798497860,
+              "exists": true
+            }
+          ],
+          "catalog_updated": "2026-12-10",
+          "catalog": [
+            {
+              "id": "basecompute/Inkling-2-Mini",
+              "hf_repo": "basecompute/Inkling-2-Mini",
+              "file": "Inkling-2-Mini.base",
+              "arch": "inkling2_loop",
+              "quant": "default-bf16",
+              "size": 19540492288,
+              "backend": "metal",
+              "downloaded": false
+            },
+            {
+              "id": "basecompute/Inkling-2-Mini-DFlash2",
+              "hf_repo": "basecompute/Inkling-2-Mini-DFlash2",
+              "file": "Inkling-2-Mini-DFlash2-F16.base",
+              "arch": "dflash",
+              "quant": "default-f16",
+              "size": 1911362048,
+              "speculator": "dflash",
+              "speculator_for": "basecompute/Inkling-2-Mini",
+              "downloaded": false
+            },
+            {
+              "id": "basecompute/Llama-3.2-1B-Instruct",
+              "hf_repo": "basecompute/Llama-3.2-1B-Instruct",
+              "file": "Llama-3.2-1B-Instruct-cuda-q4mix.base",
+              "arch": "llama",
+              "quant": "cuda-q4mix",
+              "size": 1079447552,
+              "backend": "cuda",
+              "downloaded": false
+            }
+          ]
+        }
+        """
+
+        let response = try ModelsCatalogParser.parse(Data(json.utf8))
+        XCTAssertEqual(response.schema, 1)
+        XCTAssertEqual(response.catalogUpdated, "2026-12-10")
+        XCTAssertEqual(response.downloaded.count, 1)
+        XCTAssertEqual(response.downloaded[0].id, "basecompute/Qwen4-35B-A3B:default-q4")
+        XCTAssertEqual(response.downloaded[0].runtime, "basert")
+
+        XCTAssertEqual(response.catalog.count, 3)
+        XCTAssertFalse(response.catalog[0].isSpeculator)
+        XCTAssertFalse(response.catalog[0].isCUDAOnly)
+        XCTAssertEqual(response.catalog[0].serveSpecifier, "basecompute/Inkling-2-Mini:default-bf16")
+
+        XCTAssertTrue(response.catalog[1].isSpeculator)
+        XCTAssertTrue(response.catalog[2].isCUDAOnly)
+    }
+
+    // MARK: - Runtimes Table Parser
+
+    func testRuntimesTableParsing() {
+        let output = """
+        RUNTIME             STATE          INSTALL      VERSION  INSTALLABLE        READS  DEVICE (MEMORY BUDGET)          WORKER
+        basert              ready          -            0.6.2    0.6.2 (installed)  base   Metal: Apple M1 Ultra, 47.3 GB  built in
+        basert@0.6.2-metal  ready          0.6.2-metal  0.6.2    -                  base   Metal: Apple M1 Ultra, 47.3 GB  installed: basert/0.6.2-metal
+        llamacpp            not installed  -            -        b13597             gguf   -                               shipped with superfluid
+        mlx                 not installed  -            -        0.33.0             mlx    -                               shipped with superfluid
+        llamacpp: the llamacpp runtime is not installed: llama.cpp not found
+        mlx: the mlx runtime is not installed
+        `superfluid runtime versions <id>` lists every version
+        """
+
+        let runtimes = RuntimesTableParser.parse(output)
+        XCTAssertEqual(runtimes.count, 4)
+
+        XCTAssertEqual(runtimes[0].id, "basert")
+        XCTAssertTrue(runtimes[0].isReady)
+        XCTAssertTrue(runtimes[0].isBaseRuntime)
+        XCTAssertEqual(runtimes[0].version, "0.6.2")
+        XCTAssertEqual(runtimes[0].reads, "base")
+        XCTAssertEqual(runtimes[0].parsedMemoryBudgetGB ?? 0, 47.3, accuracy: 0.01)
+
+        XCTAssertEqual(runtimes[1].id, "basert@0.6.2-metal")
+        XCTAssertFalse(runtimes[1].isBaseRuntime)
+
+        XCTAssertEqual(runtimes[2].id, "llamacpp")
+        XCTAssertFalse(runtimes[2].isReady)
+        XCTAssertEqual(runtimes[2].installable, "b13597")
+
+        XCTAssertEqual(runtimes[3].id, "mlx")
+        XCTAssertFalse(runtimes[3].isReady)
+        XCTAssertEqual(runtimes[3].reads, "mlx")
+    }
+
+    // MARK: - Process Adoption Parser (Live Command Match)
+
+    func testProcessAdoptionLiveCommandParsing() throws {
+        let psSample = """
+          1     0    5120 /sbin/launchd
+        610 69120   11344 superfluid serve basecompute/Qwen4-35B-A3B:default-q4 --no-tui --http 127.0.0.1:8453 --max-batch 1 --kv-bits 8 --speculate off
+        614   610 33030608 /Users/tonyholovka/.superfluid/versions/0.2.12/bin/superfluid-workerd --engine basert --model /Users/tonyholovka/Library/Caches/baseRT/models/basecompute/Qwen4-35B-A3B/default-q4/model.base --max-context 100352 --max-batch 1 --kv-bits 8 --frames-fd 3 --fd-channel-fd 4
+        """
+
+        let adopted = try XCTUnwrap(ProcessAdoptionParser.parsePSOutput(psSample, targetHost: "127.0.0.1", targetPort: 8453))
+        XCTAssertEqual(adopted.pid, 610)
+        XCTAssertEqual(adopted.workerPIDs, [614])
+        XCTAssertEqual(adopted.workerRSSKilobytes, 33_030_608)
+        XCTAssertEqual(adopted.totalRSSKilobytes, 33_041_952)
+        XCTAssertEqual(adopted.workerRSSGigabytes, 31.50, accuracy: 0.02)
+
+        let cfg = adopted.parsedConfig
+        XCTAssertEqual(cfg.model, "basecompute/Qwen4-35B-A3B:default-q4")
+        XCTAssertEqual(cfg.host, "127.0.0.1")
+        XCTAssertEqual(cfg.port, 8453)
+        XCTAssertEqual(cfg.maxBatch, 1)
+        XCTAssertEqual(cfg.kvBits, .q8)
+        XCTAssertEqual(cfg.speculate, .off)
+        XCTAssertEqual(cfg.maxContext, "auto")
+        XCTAssertEqual(cfg.pressureHigh, 85)
+        XCTAssertTrue(cfg.osPressure)
+    }
+
+    // MARK: - CLI Argument Builder
+
+    func testCLIArgumentBuilder() {
+        var config = ServerConfig(
+            model: "basecompute/Qwen4-35B-A3B:default-q4",
+            host: "127.0.0.1",
+            port: 8453,
+            maxBatch: 1,
+            maxContext: "auto",
+            speculate: .off,
+            kvBits: .q8,
+            runtime: .auto,
+            park: true,
+            parkLossy: false,
+            osPressure: true,
+            pressureHigh: 85
+        )
+
+        let args = CLIArgumentBuilder.buildServeArguments(for: config)
+        XCTAssertEqual(args, [
+            "serve",
+            "basecompute/Qwen4-35B-A3B:default-q4",
+            "--no-tui",
+            "--http", "127.0.0.1:8453",
+            "--max-batch", "1",
+            "--kv-bits", "8",
+            "--speculate", "off",
+            "--park"
+        ])
+
+        config.maxContext = "65536"
+        config.pressureHigh = 80
+        config.osPressure = false
+        config.runtime = .mlx
+        let args2 = CLIArgumentBuilder.buildServeArguments(for: config)
+        XCTAssertTrue(args2.contains("--max-context"))
+        XCTAssertTrue(args2.contains("65536"))
+        XCTAssertTrue(args2.contains("--pressure-high"))
+        XCTAssertTrue(args2.contains("80"))
+        XCTAssertTrue(args2.contains("--no-os-pressure"))
+        XCTAssertTrue(args2.contains("--runtime"))
+        XCTAssertTrue(args2.contains("mlx"))
+    }
+
+    // MARK: - Pull Progress Parser
+
+    func testPullProgressParsing() throws {
+        let line = "pulling model.base 42.5%  14.2 GB / 33.4 GB  52.4 MB/s  6m12s left"
+        let progress = try XCTUnwrap(PullProgressParser.parse(line: line))
+        XCTAssertEqual(progress.percent ?? -1, 42.5, accuracy: 0.01)
+        XCTAssertEqual(progress.speedText, "52.4 MB/s")
+        XCTAssertEqual(progress.downloadedText, "14.2 GB / 33.4 GB")
+        XCTAssertEqual(progress.etaText, "6m12s left")
+    }
+
+    // MARK: - Local Model Scanner (Including HF Symlinked MLX Snapshots)
+
+    func testLocalFolderScannerResolvesHFSymlinkedMLXAndBaseAndGGUF() throws {
+        let tempRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("superfluid-scanner-test-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempRoot) }
+
+        let fm = FileManager.default
+
+        // 1. Hugging Face cache layout with symlinked blob for MLX model
+        let hfRoot = tempRoot.appendingPathComponent("hf_hub", isDirectory: true)
+        let blobsDir = hfRoot.appendingPathComponent("models--LiquidAI--LFM3-1.7B-MLX-8bit/blobs", isDirectory: true)
+        let snapDir = hfRoot.appendingPathComponent("models--LiquidAI--LFM3-1.7B-MLX-8bit/snapshots/rev123", isDirectory: true)
+        try fm.createDirectory(at: blobsDir, withIntermediateDirectories: true)
+        try fm.createDirectory(at: snapDir, withIntermediateDirectories: true)
+
+        let weightBlob = blobsDir.appendingPathComponent("sha256-weights")
+        let weightPayload = Data(repeating: 0xAB, count: 4096)
+        try weightPayload.write(to: weightBlob)
+
+        let configBlob = blobsDir.appendingPathComponent("sha256-config")
+        try Data("{\"model_type\":\"lfm\"}".utf8).write(to: configBlob)
+
+        try fm.createSymbolicLink(
+            at: snapDir.appendingPathComponent("model.safetensors"),
+            withDestinationURL: weightBlob
+        )
+        try fm.createSymbolicLink(
+            at: snapDir.appendingPathComponent("config.json"),
+            withDestinationURL: configBlob
+        )
+
+        // 2. BaseRT cache layout (.base)
+        let baseDir = tempRoot.appendingPathComponent("baseRT/models/basecompute/Qwen4-35B-A3B/default-q4", isDirectory: true)
+        try fm.createDirectory(at: baseDir, withIntermediateDirectories: true)
+        try Data(repeating: 0xCD, count: 2048).write(to: baseDir.appendingPathComponent("model.base"))
+
+        // 3. Local GGUF file (.gguf)
+        let ggufDir = tempRoot.appendingPathComponent("ggufs", isDirectory: true)
+        try fm.createDirectory(at: ggufDir, withIntermediateDirectories: true)
+        try Data(repeating: 0xEF, count: 1024).write(to: ggufDir.appendingPathComponent("Qwen3-8B-Q4_K_M.gguf"))
+
+        let models = LocalModelScanner.scan(folders: [hfRoot.path, tempRoot.appendingPathComponent("baseRT/models").path, ggufDir.path])
+        XCTAssertEqual(models.count, 3)
+
+        let mlx = try XCTUnwrap(models.first(where: { $0.runtime == "mlx" }))
+        XCTAssertEqual(mlx.displayName, "LiquidAI/LFM3-1.7B-MLX-8bit")
+        XCTAssertEqual(mlx.sizeBytes, Int64(4096 + "{\"model_type\":\"lfm\"}".utf8.count))
+        XCTAssertTrue(mlx.isDirectory)
+
+        let basert = try XCTUnwrap(models.first(where: { $0.runtime == "basert" }))
+        XCTAssertEqual(basert.displayName, "basecompute/Qwen4-35B-A3B:default-q4")
+        XCTAssertEqual(basert.sizeBytes, 2048)
+
+        let gguf = try XCTUnwrap(models.first(where: { $0.runtime == "llamacpp" }))
+        XCTAssertEqual(gguf.displayName, "Qwen3-8B-Q4_K_M")
+        XCTAssertEqual(gguf.sizeBytes, 1024)
+    }
+
+    // MARK: - Telemetry SQLite Store
+
+    func testTelemetryStoreRecordAndPulse() {
+        let dbURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("superfluid-telemetry-\(UUID().uuidString).sqlite3")
+        defer {
+            try? FileManager.default.removeItem(at: dbURL)
+            try? FileManager.default.removeItem(atPath: dbURL.path + "-wal")
+            try? FileManager.default.removeItem(atPath: dbURL.path + "-shm")
+        }
+
+        let store = TelemetryStore(databaseURL: dbURL)
+        let now = Date()
+
+        let s1 = TelemetrySample(
+            timestamp: now.addingTimeInterval(-30),
+            systemUsedPercent: 62,
+            systemUsedGB: 39.7,
+            systemTotalGB: 64,
+            pressureLevel: .normal,
+            workerRSSGB: 31.5,
+            kvPoolUsed: 4000,
+            kvPoolTotal: 12548,
+            kvOccupancyPercent: 31.8,
+            prefillTokS: 500,
+            decodeTokS: 72,
+            ttftMs: 800,
+            prefillTokensTotal: 10_000,
+            decodeTokensTotal: 5_000,
+            warmPrefixTokensTotal: 20_000,
+            coldAdmissionsTotal: 4,
+            osPressureEventsTotal: 1,
+            pressureEvictionsTotal: 0,
+            modelName: "basecompute/Qwen4-35B-A3B"
+        )
+        let s2 = TelemetrySample(
+            timestamp: now.addingTimeInterval(-10),
+            systemUsedPercent: 64,
+            systemUsedGB: 41.0,
+            systemTotalGB: 64,
+            pressureLevel: .normal,
+            workerRSSGB: 31.6,
+            kvPoolUsed: 8198,
+            kvPoolTotal: 12548,
+            kvOccupancyPercent: 65.3,
+            prefillTokS: 600,
+            decodeTokS: 75,
+            ttftMs: 650,
+            prefillTokensTotal: 12_500,
+            decodeTokensTotal: 6_200,
+            warmPrefixTokensTotal: 28_000,
+            coldAdmissionsTotal: 5,
+            osPressureEventsTotal: 1,
+            pressureEvictionsTotal: 0,
+            modelName: "basecompute/Qwen4-35B-A3B"
+        )
+
+        store.record(s1)
+        store.record(s2)
+
+        XCTAssertEqual(store.sampleCount(), 2)
+        let recent = store.samples(since: now.addingTimeInterval(-120), until: now)
+        XCTAssertEqual(recent.count, 2)
+        XCTAssertEqual(recent.last?.kvPoolUsed, 8198)
+
+        let pulse = store.pulseSnapshot(windowSeconds: 3600, bucketCount: 12, now: now)
+        XCTAssertEqual(pulse.totalColdPrefillTokens, 2_500, accuracy: 0.1)
+        XCTAssertEqual(pulse.totalDecodedTokens, 1_200, accuracy: 0.1)
+        XCTAssertEqual(pulse.totalWarmTokens, 8_000, accuracy: 0.1)
+    }
+
+    // MARK: - AppearanceMode & Backward-Compatible AppSettings
+
+    func testLegacySettingsJSONDecodesCleanlyWithDefaultLightAppearance() throws {
+        // Legacy settings.json without `appearanceMode` MUST preserve watchedFolders & serverConfig.
+        let legacyJSON = """
+        {
+          "customModelPaths" : [],
+          "serverConfig" : {
+            "apiKeyFile" : "",
+            "extraFlags" : "",
+            "host" : "127.0.0.1",
+            "kvBits" : "8",
+            "maxBatch" : 1,
+            "maxContext" : "auto",
+            "model" : "basecompute/Qwen4-35B-A3B:default-q4",
+            "modelDir" : "",
+            "osPressure" : true,
+            "park" : false,
+            "parkLossy" : false,
+            "port" : 8453,
+            "pressureHigh" : 85,
+            "runtime" : "auto",
+            "speculate" : "off"
+          },
+          "watchedFolders" : [
+            "/Volumes/Extreme SSD/3 Resources/LLLM/basecompute",
+            "/Users/tonyholovka/.cache/huggingface/hub"
+          ]
+        }
+        """
+
+        let decoded = try JSONDecoder().decode(AppSettings.self, from: Data(legacyJSON.utf8))
+        XCTAssertEqual(decoded.appearanceMode, .light)
+        XCTAssertEqual(decoded.serverConfig.model, "basecompute/Qwen4-35B-A3B:default-q4")
+        XCTAssertEqual(decoded.serverConfig.port, 8453)
+        XCTAssertEqual(decoded.watchedFolders, [
+            "/Volumes/Extreme SSD/3 Resources/LLLM/basecompute",
+            "/Users/tonyholovka/.cache/huggingface/hub"
+        ])
+    }
+
+    func testAppearanceModePersistenceRoundTripAndCycle() throws {
+        XCTAssertEqual(AppearanceMode.light.nextCycled, .dark)
+        XCTAssertEqual(AppearanceMode.dark.nextCycled, .system)
+        XCTAssertEqual(AppearanceMode.system.nextCycled, .light)
+
+        let tempURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("superfluid-settings-\(UUID().uuidString).json")
+        defer { try? FileManager.default.removeItem(at: tempURL) }
+
+        var settings = AppSettings(
+            watchedFolders: ["/Volumes/Extreme SSD/3 Resources/LLLM/basecompute"],
+            appearanceMode: .dark
+        )
+        try SettingsStore.save(settings, to: tempURL)
+        let loaded = SettingsStore.load(from: tempURL)
+        XCTAssertEqual(loaded.appearanceMode, .dark)
+        XCTAssertEqual(loaded.watchedFolders, ["/Volumes/Extreme SSD/3 Resources/LLLM/basecompute"])
+
+        settings.appearanceMode = .system
+        try SettingsStore.save(settings, to: tempURL)
+        XCTAssertEqual(SettingsStore.load(from: tempURL).appearanceMode, .system)
+    }
+}
