@@ -140,7 +140,12 @@ public enum FleetPlacementPolicy: String, CaseIterable, Codable, Sendable, Ident
 
 public struct ServerConfig: Codable, Equatable, Sendable {
     public var role: MachineRole
-    public var model: String
+    public var model: String {
+        didSet {
+            guard model != oldValue else { return }
+            syncInferenceSlotFromPrimary()
+        }
+    }
     public var modelDir: String
     public var host: String
     public var port: Int
@@ -149,13 +154,27 @@ public struct ServerConfig: Codable, Equatable, Sendable {
     public var maxContext: String
     public var speculate: SpeculateOption
     public var kvBits: KVBitsOption
-    public var runtime: RuntimeChoice
+    public var runtime: RuntimeChoice {
+        didSet {
+            guard runtime != oldValue else { return }
+            syncInferenceSlotFromPrimary()
+        }
+    }
     public var park: Bool
     public var parkLossy: Bool
     public var osPressure: Bool
     public var pressureHigh: Int
     public var apiKeyFile: String
     public var extraFlags: String
+
+    // Multi-Modality Role Slots & Residency
+    public var roleSlots: [ModelRole: RoleAssignment] {
+        didSet {
+            guard roleSlots != oldValue else { return }
+            syncPrimaryFromInferenceSlot()
+        }
+    }
+    public var idleTimeoutSeconds: Int
 
     // Fleet Head & Node Join settings
     public var fleetListenAddress: String
@@ -189,7 +208,9 @@ public struct ServerConfig: Codable, Equatable, Sendable {
         fleetPoolHigh: Int = 90,
         joinHeadAddress: String = "",
         nodeIdentity: String = "",
-        followHeadModel: Bool = true
+        followHeadModel: Bool = true,
+        roleSlots: [ModelRole: RoleAssignment]? = nil,
+        idleTimeoutSeconds: Int = 300
     ) {
         self.role = role
         self.model = model
@@ -214,6 +235,28 @@ public struct ServerConfig: Codable, Equatable, Sendable {
         self.joinHeadAddress = joinHeadAddress
         self.nodeIdentity = nodeIdentity
         self.followHeadModel = followHeadModel
+        self.idleTimeoutSeconds = max(0, idleTimeoutSeconds)
+
+        if var providedSlots = roleSlots {
+            if let inferenceSlot = providedSlots[.inference] {
+                if case .localSuperfluid(let slotModel, let slotRuntime, _) = inferenceSlot {
+                    let trimmedSlotModel = slotModel.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !trimmedSlotModel.isEmpty {
+                        self.model = trimmedSlotModel
+                        self.runtime = slotRuntime
+                    }
+                }
+            } else if !model.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                providedSlots[.inference] = .localSuperfluid(model: model, runtime: runtime, residency: .pinned)
+            }
+            self.roleSlots = providedSlots
+        } else {
+            var defaultSlots: [ModelRole: RoleAssignment] = [:]
+            if !model.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                defaultSlots[.inference] = .localSuperfluid(model: model, runtime: runtime, residency: .pinned)
+            }
+            self.roleSlots = defaultSlots
+        }
     }
 
     enum CodingKeys: String, CodingKey {
@@ -233,6 +276,8 @@ public struct ServerConfig: Codable, Equatable, Sendable {
         case pressureHigh
         case apiKeyFile
         case extraFlags
+        case roleSlots
+        case idleTimeoutSeconds
         case fleetListenAddress
         case fleetDialPeers
         case fleetPolicy
@@ -244,8 +289,11 @@ public struct ServerConfig: Codable, Equatable, Sendable {
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
+        let decodedModel = try c.decodeIfPresent(String.self, forKey: .model) ?? "basecompute/Qwen4-35B-A3B:default-q4"
+        let decodedRuntime = try c.decodeIfPresent(RuntimeChoice.self, forKey: .runtime) ?? .auto
+
         self.role = try c.decodeIfPresent(MachineRole.self, forKey: .role) ?? .standalone
-        self.model = try c.decodeIfPresent(String.self, forKey: .model) ?? "basecompute/Qwen4-35B-A3B:default-q4"
+        self.model = decodedModel
         self.modelDir = try c.decodeIfPresent(String.self, forKey: .modelDir) ?? ""
         self.host = try c.decodeIfPresent(String.self, forKey: .host) ?? "127.0.0.1"
         self.port = try c.decodeIfPresent(Int.self, forKey: .port) ?? 8453
@@ -253,7 +301,7 @@ public struct ServerConfig: Codable, Equatable, Sendable {
         self.maxContext = try c.decodeIfPresent(String.self, forKey: .maxContext) ?? "auto"
         self.speculate = try c.decodeIfPresent(SpeculateOption.self, forKey: .speculate) ?? .off
         self.kvBits = try c.decodeIfPresent(KVBitsOption.self, forKey: .kvBits) ?? .auto
-        self.runtime = try c.decodeIfPresent(RuntimeChoice.self, forKey: .runtime) ?? .auto
+        self.runtime = decodedRuntime
         self.park = try c.decodeIfPresent(Bool.self, forKey: .park) ?? false
         self.parkLossy = try c.decodeIfPresent(Bool.self, forKey: .parkLossy) ?? false
         self.osPressure = try c.decodeIfPresent(Bool.self, forKey: .osPressure) ?? true
@@ -267,6 +315,103 @@ public struct ServerConfig: Codable, Equatable, Sendable {
         self.joinHeadAddress = try c.decodeIfPresent(String.self, forKey: .joinHeadAddress) ?? ""
         self.nodeIdentity = try c.decodeIfPresent(String.self, forKey: .nodeIdentity) ?? ""
         self.followHeadModel = try c.decodeIfPresent(Bool.self, forKey: .followHeadModel) ?? true
+        self.idleTimeoutSeconds = max(0, try c.decodeIfPresent(Int.self, forKey: .idleTimeoutSeconds) ?? 300)
+
+        var decodedSlots = try c.decodeIfPresent([ModelRole: RoleAssignment].self, forKey: .roleSlots) ?? [:]
+        if decodedSlots[.inference] == nil {
+            if !decodedModel.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                decodedSlots[.inference] = .localSuperfluid(model: decodedModel, runtime: decodedRuntime, residency: .pinned)
+            }
+        } else if case .localSuperfluid(let slotModel, let slotRuntime, _) = decodedSlots[.inference] {
+            let trimmed = slotModel.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty {
+                self.model = trimmed
+                self.runtime = slotRuntime
+            }
+        }
+        self.roleSlots = decodedSlots
+    }
+
+    private mutating func syncInferenceSlotFromPrimary() {
+        let trimmed = model.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty {
+            if case .localSuperfluid = roleSlots[.inference] {
+                roleSlots[.inference] = .unassigned
+            }
+            return
+        }
+        let residency = roleSlots[.inference]?.residency ?? .pinned
+        let target = RoleAssignment.localSuperfluid(model: model, runtime: runtime, residency: residency)
+        if roleSlots[.inference] != target {
+            roleSlots[.inference] = target
+        }
+    }
+
+    private mutating func syncPrimaryFromInferenceSlot() {
+        guard let slot = roleSlots[.inference] else { return }
+        switch slot {
+        case .localSuperfluid(let slotModel, let slotRuntime, _):
+            if model != slotModel {
+                model = slotModel
+            }
+            if runtime != slotRuntime {
+                runtime = slotRuntime
+            }
+        case .unassigned:
+            if !model.isEmpty {
+                model = ""
+            }
+        case .remoteAPI, .legacyJev, .sidecarAdapter:
+            break
+        }
+    }
+
+    /// Deduplicated list of all pinned local Superfluid models (primary `.inference` first, then remaining roles).
+    public var pinnedLocalModels: [(model: String, runtime: RuntimeChoice)] {
+        var result: [(model: String, runtime: RuntimeChoice)] = []
+        var seen = Set<String>()
+
+        func appendIfPinned(_ assignment: RoleAssignment?) {
+            guard case .localSuperfluid(let rawModel, let rt, let residency) = assignment,
+                  residency == .pinned else {
+                return
+            }
+            let trimmed = rawModel.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty, seen.insert(trimmed).inserted else { return }
+            result.append((model: trimmed, runtime: rt))
+        }
+
+        if let inferenceSlot = roleSlots[.inference] {
+            appendIfPinned(inferenceSlot)
+        } else {
+            let trimmed = model.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty, seen.insert(trimmed).inserted {
+                result.append((model: trimmed, runtime: runtime))
+            }
+        }
+
+        for role in ModelRole.allCases where role != .inference {
+            appendIfPinned(roleSlots[role])
+        }
+        return result
+    }
+
+    public var hasOnDemandLocalSlots: Bool {
+        for role in ModelRole.allCases {
+            if case .localSuperfluid(let m, _, .onDemand) = roleSlots[role],
+               !m.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                return true
+            }
+        }
+        return false
+    }
+
+    public var assignedLocalDecisionModel: String? {
+        guard case .localSuperfluid(let m, _, _) = roleSlots[.decisions] else {
+            return nil
+        }
+        let trimmed = m.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? nil : trimmed
     }
 
     public var httpAddress: String {
@@ -320,24 +465,71 @@ public struct ServerConfig: Codable, Equatable, Sendable {
         copy.fleetPoolHigh = min(max(copy.fleetPoolHigh, 50), 99)
         copy.joinHeadAddress = copy.joinHeadAddress.trimmingCharacters(in: .whitespacesAndNewlines)
         copy.nodeIdentity = copy.nodeIdentity.trimmingCharacters(in: .whitespacesAndNewlines)
+        copy.idleTimeoutSeconds = max(0, copy.idleTimeoutSeconds)
         if copy.parkLossy { copy.park = true }
 
-        if !copy.model.isEmpty && copy.runtime != .auto {
-            let lower = copy.model.lowercased()
-            // Heal definite format mismatches (e.g. `.base` or `basecompute/...` non-GGUF forced onto `llamacpp`),
-            // while preserving explicit `--runtime mlx` or `--runtime llamacpp` on generic Hugging Face repo IDs.
-            let definitelyBaseRT = lower.hasSuffix(".base")
-                || (lower.hasPrefix("basecompute/") && !lower.contains("gguf") && !lower.contains("mlx"))
-            let definitelyGGUF = lower.hasSuffix(".gguf") || lower.contains("gguf")
-            let definitelyMLX = lower.hasPrefix("mlx-community/") || lower.contains("mlx")
+        copy.runtime = Self.healedRuntime(copy.runtime, forModel: copy.model)
 
-            if (definitelyBaseRT && copy.runtime != .basert)
-                || (definitelyGGUF && copy.runtime != .llamacpp)
-                || (definitelyMLX && copy.runtime != .mlx) {
-                copy.runtime = .auto
+        var cleanedSlots: [ModelRole: RoleAssignment] = [:]
+        for (role, assignment) in copy.roleSlots {
+            switch assignment {
+            case .unassigned:
+                cleanedSlots[role] = .unassigned
+            case .localSuperfluid(let slotModel, let slotRuntime, let residency):
+                let trimmed = slotModel.trimmingCharacters(in: .whitespacesAndNewlines)
+                if trimmed.isEmpty {
+                    cleanedSlots[role] = .unassigned
+                } else {
+                    let healedRT = Self.healedRuntime(slotRuntime, forModel: trimmed)
+                    cleanedSlots[role] = .localSuperfluid(model: trimmed, runtime: healedRT, residency: residency)
+                }
+            case .remoteAPI(let profileID):
+                let trimmed = profileID.trimmingCharacters(in: .whitespacesAndNewlines)
+                cleanedSlots[role] = trimmed.isEmpty ? .unassigned : .remoteAPI(profileID: trimmed)
+            case .legacyJev(let backendID):
+                let trimmed = backendID.trimmingCharacters(in: .whitespacesAndNewlines)
+                cleanedSlots[role] = trimmed.isEmpty ? .unassigned : .legacyJev(backendID: trimmed)
+            case .sidecarAdapter(let name, let endpoint):
+                let cleanName = name.trimmingCharacters(in: .whitespacesAndNewlines)
+                let cleanEndpoint = endpoint.trimmingCharacters(in: .whitespacesAndNewlines)
+                if cleanName.isEmpty && cleanEndpoint.isEmpty {
+                    cleanedSlots[role] = .unassigned
+                } else {
+                    cleanedSlots[role] = .sidecarAdapter(name: cleanName, endpoint: cleanEndpoint)
+                }
             }
         }
+
+        if !copy.model.isEmpty {
+            let inferenceResidency = cleanedSlots[.inference]?.residency ?? .pinned
+            cleanedSlots[.inference] = .localSuperfluid(
+                model: copy.model,
+                runtime: copy.runtime,
+                residency: inferenceResidency
+            )
+        } else if case .localSuperfluid = cleanedSlots[.inference] {
+            cleanedSlots[.inference] = .unassigned
+        }
+        copy.roleSlots = cleanedSlots
         return copy
+    }
+
+    private static func healedRuntime(_ runtime: RuntimeChoice, forModel model: String) -> RuntimeChoice {
+        guard !model.isEmpty && runtime != .auto else { return runtime }
+        let lower = model.lowercased()
+        // Heal definite format mismatches (e.g. `.base` or `basecompute/...` non-GGUF forced onto `llamacpp`),
+        // while preserving explicit `--runtime mlx` or `--runtime llamacpp` on generic Hugging Face repo IDs.
+        let definitelyBaseRT = lower.hasSuffix(".base")
+            || (lower.hasPrefix("basecompute/") && !lower.contains("gguf") && !lower.contains("mlx"))
+        let definitelyGGUF = lower.hasSuffix(".gguf") || lower.contains("gguf")
+        let definitelyMLX = lower.hasPrefix("mlx-community/") || lower.contains("mlx")
+
+        if (definitelyBaseRT && runtime != .basert)
+            || (definitelyGGUF && runtime != .llamacpp)
+            || (definitelyMLX && runtime != .mlx) {
+            return .auto
+        }
+        return runtime
     }
 }
 

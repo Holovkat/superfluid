@@ -19,6 +19,17 @@ private enum MetricTileKey: String, CaseIterable, Identifiable {
     var id: String { rawValue }
 }
 
+private enum QuickSwitchTab: String, CaseIterable, Identifiable, Hashable {
+    case inference = "Inference"
+    case decisions = "Decisions"
+    var id: String { rawValue }
+}
+
+@MainActor
+private enum QuickSwitchTabHint {
+    static var preferred: QuickSwitchTab = .inference
+}
+
 struct PopoverAnchorView: NSViewRepresentable {
     let controller: ServiceController
     let slot: MenuPopoverSlot
@@ -52,6 +63,7 @@ struct MenuBarPopoverView: View {
         VStack(alignment: .leading, spacing: 14) {
             topControlRow
             heroMetricHeader
+            compactRolePillsRow
 
             switch mode {
             case .monitor:
@@ -193,16 +205,28 @@ struct MenuBarPopoverView: View {
 
             VStack(alignment: .trailing, spacing: 5) {
                 HStack(spacing: 6) {
+                    Circle()
+                        .fill(
+                            LinearGradient(
+                                colors: [palette.chartCyan, palette.chartBlue],
+                                startPoint: .topLeading,
+                                endPoint: .bottomTrailing
+                            )
+                        )
+                        .frame(width: 8, height: 8)
+                        .shadow(color: palette.chartCyan.opacity(0.55), radius: 3)
+
                     TactileCopyableModelName(
                         displayText: shortModelTitle,
                         copyValue: controller.activeModelCopyName,
                         palette: palette,
-                        font: .system(size: 14, weight: .semibold)
+                        font: .system(size: 13.5, weight: .semibold)
                     ) { copied in
                         controller.copyModelName(copied)
                     }
 
                     Button {
+                        QuickSwitchTabHint.preferred = .inference
                         controller.toggleOverlay(.modelPicker)
                     } label: {
                         Image(systemName: "chevron.down")
@@ -213,7 +237,7 @@ struct MenuBarPopoverView: View {
                             .contentShape(Circle())
                     }
                     .buttonStyle(.plain)
-                    .help("Switch model")
+                    .help("Quick switch Inference or Decisions model")
                 }
                 .background(PopoverAnchorView(controller: controller, slot: .modelPicker))
 
@@ -232,6 +256,77 @@ struct MenuBarPopoverView: View {
             }
         }
         .padding(.horizontal, 2)
+    }
+
+    // MARK: - Calm Compact Decisions Role Pill (Inference is in Hero above)
+
+    private var compactRolePillsRow: some View {
+        let isRemote = controller.isDecisionUsingRemoteAPI
+        let decisionSlot = controller.draftConfig.roleSlots[.decisions] ?? .unassigned
+        let isAssigned = decisionSlot.isAssigned || !controller.jevSettings.selectedBackend.isEmpty
+        let decisionName: String = {
+            let raw = controller.activeDecisionSummary
+            if let slash = raw.lastIndex(of: "/") {
+                return String(raw[raw.index(after: slash)...])
+            }
+            return raw
+        }()
+        let cacheBadge: (text: String, dot: Color) = {
+            if case .externalOwner = controller.jevGatewayState {
+                return ("EXT :8096", palette.amber)
+            }
+            if let stats = controller.decisionCacheStats, stats.totalRequests > 0 {
+                return (String(format: "%.0f%% HIT", stats.hitRatePercent), palette.emerald)
+            }
+            if controller.jevSettings.decisionCacheEnabled {
+                return ("CACHE ON", palette.emerald)
+            }
+            return ("CACHE OFF", palette.inkMuted)
+        }()
+
+        return HStack(spacing: 8) {
+            Button {
+                QuickSwitchTabHint.preferred = .decisions
+                controller.toggleOverlay(.modelPicker)
+            } label: {
+                HStack(spacing: 7) {
+                    DecisionBackendPip(
+                        isRemoteAPI: isRemote,
+                        isAssigned: isAssigned,
+                        palette: palette,
+                        size: 11
+                    )
+
+                    Text("DECISIONS")
+                        .font(.system(size: 8.5, weight: .bold, design: .monospaced))
+                        .foregroundStyle(palette.inkMuted)
+
+                    Text(decisionName)
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(palette.ink)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+
+                    Spacer(minLength: 4)
+
+                    TactileMicroTag(
+                        text: cacheBadge.text,
+                        palette: palette,
+                        dotColor: cacheBadge.dot
+                    )
+
+                    Image(systemName: "chevron.down")
+                        .font(.system(size: 8, weight: .bold))
+                        .foregroundStyle(palette.coral)
+                }
+                .padding(.horizontal, 11)
+                .padding(.vertical, 6.5)
+                .tactileRaised(palette, cornerRadius: 13)
+                .contentShape(RoundedRectangle(cornerRadius: 13, style: .continuous))
+            }
+            .buttonStyle(.plain)
+            .help("Quick switch Decision backend (Local Superfluid or Remote API)")
+        }
     }
 
     // MARK: - Recessed 6-Tile Metric Strip Tray (Screenshot 1)
@@ -1353,6 +1448,7 @@ struct TokenPulseView: View {
 struct ModelPickerPopover: View {
     @ObservedObject var controller: ServiceController
     @Environment(\.colorScheme) private var systemColorScheme
+    @State private var selectedTab: QuickSwitchTab = QuickSwitchTabHint.preferred
 
     private var palette: TactilePalette {
         TactilePalette.resolve(mode: controller.appearanceMode, systemScheme: systemColorScheme)
@@ -1360,62 +1456,234 @@ struct ModelPickerPopover: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                TactileSegmentedControl(
+                    options: QuickSwitchTab.allCases,
+                    selection: $selectedTab,
+                    palette: palette,
+                    horizontalPadding: 12,
+                    verticalPadding: 5,
+                    expandEqually: true
+                ) { $0.rawValue }
+            }
+            .padding(.horizontal, 10)
+            .padding(.top, 10)
+
             ScrollView {
                 VStack(alignment: .leading, spacing: 6) {
-                    if !controller.catalogResponse.downloaded.isEmpty {
-                        sectionHeader("DOWNLOADED HUB MODELS")
-                        ForEach(controller.catalogResponse.downloaded) { model in
-                            modelRow(
-                                specifier: model.id,
-                                title: model.displayName,
-                                detail: "\(model.runtime) · \(Formatters.byteSize(model.size))"
-                            )
-                        }
-                    }
-
-                    if !controller.localModels.isEmpty {
-                        sectionHeader("LOCAL FOLDER MODELS")
-                        ForEach(controller.localModels) { model in
-                            modelRow(
-                                specifier: model.path,
-                                title: model.displayName,
-                                detail: "\(model.runtime) · \(Formatters.byteSize(model.sizeBytes))"
-                            )
-                        }
-                    }
-
-                    if controller.catalogResponse.downloaded.isEmpty && controller.localModels.isEmpty {
-                        Text("No local or downloaded models found.")
-                            .font(.caption)
-                            .foregroundStyle(palette.inkSecondary)
-                            .padding(.vertical, 8)
+                    if selectedTab == .inference {
+                        inferenceQuickList
+                    } else {
+                        decisionsQuickList
                     }
                 }
-                .padding(10)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 6)
             }
-            .frame(maxHeight: 280)
+            .frame(maxHeight: 290)
 
             Divider().overlay(palette.divider)
 
-            Button {
-                controller.closeOverlay(.modelPicker)
-                controller.openStudio(tab: .catalog)
-            } label: {
-                HStack {
-                    Image(systemName: "square.stack.3d.down.right")
-                    Text("Browse Hub Catalog & Folders…")
-                    Spacer()
+            HStack {
+                Button {
+                    controller.closeOverlay(.modelPicker)
+                    controller.modelsSubTab = .roleSlots
+                    controller.expandedRoleSlot = selectedTab == .decisions ? .decisions : .inference
+                    controller.openStudio(tab: .models)
+                } label: {
+                    HStack(spacing: 6) {
+                        Image(systemName: "square.stack.3d.down.right")
+                        Text("Open Models…")
+                        Spacer()
+                        Image(systemName: "arrow.up.right")
+                            .font(.system(size: 9.5, weight: .semibold))
+                            .foregroundStyle(palette.inkMuted)
+                    }
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(palette.coral)
+                    .padding(.horizontal, 12)
+                    .padding(.bottom, 10)
                 }
-                .font(.caption.weight(.semibold))
-                .foregroundStyle(palette.coral)
-                .padding(.horizontal, 12)
-                .padding(.bottom, 10)
+                .buttonStyle(.plain)
             }
-            .buttonStyle(.plain)
         }
-        .frame(width: 332)
+        .frame(width: 344)
         .background(palette.surface)
         .preferredColorScheme(controller.appearanceMode.swiftUIColorScheme)
+        .onAppear {
+            selectedTab = QuickSwitchTabHint.preferred
+        }
+    }
+
+    @ViewBuilder
+    private var inferenceQuickList: some View {
+        if !controller.catalogResponse.downloaded.isEmpty {
+            sectionHeader("DOWNLOADED HUB MODELS")
+            ForEach(controller.catalogResponse.downloaded) { model in
+                modelRow(
+                    specifier: model.id,
+                    title: model.displayName,
+                    detail: "\(model.runtime) · \(Formatters.byteSize(model.size))"
+                )
+            }
+        }
+
+        if !controller.localModels.isEmpty {
+            sectionHeader("LOCAL FOLDER MODELS")
+            ForEach(controller.localModels) { model in
+                modelRow(
+                    specifier: model.path,
+                    title: model.displayName,
+                    detail: "\(model.runtime) · \(Formatters.byteSize(model.sizeBytes))"
+                )
+            }
+        }
+
+        if controller.catalogResponse.downloaded.isEmpty && controller.localModels.isEmpty {
+            Text("No local or downloaded models found.")
+                .font(.caption)
+                .foregroundStyle(palette.inkSecondary)
+                .padding(.vertical, 8)
+        }
+    }
+
+    @ViewBuilder
+    private var decisionsQuickList: some View {
+        let decisionSlot = controller.draftConfig.roleSlots[.decisions] ?? .unassigned
+
+        if case .externalOwner(let pid) = controller.jevGatewayState {
+            HStack(spacing: 8) {
+                Circle().fill(palette.amber).frame(width: 6, height: 6)
+                Text("External :8096\(pid.map { " (\($0))" } ?? "")")
+                    .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                    .foregroundStyle(palette.ink)
+                Spacer()
+                Button("Take Over") {
+                    controller.takeOverJevGateway()
+                }
+                .buttonStyle(.plain)
+                .font(.system(size: 10, weight: .semibold))
+                .foregroundStyle(palette.obsidianFg)
+                .padding(.horizontal, 9)
+                .padding(.vertical, 4)
+                .background(Capsule().fill(palette.obsidianGradient))
+            }
+            .padding(8)
+            .tactileWell(palette, cornerRadius: 12)
+        }
+
+        sectionHeader("LOCAL · SUPERFLUID DECISIONS")
+        let localChoices = quickDecisionLocalChoices()
+        if localChoices.isEmpty {
+            Text("No local Superfluid models installed yet.")
+                .font(.caption2)
+                .foregroundStyle(palette.inkMuted)
+                .padding(.vertical, 4)
+        } else {
+            ForEach(localChoices, id: \.specifier) { item in
+                let isSelected = decisionSlot.localModelSpecifier == item.specifier
+                Button {
+                    controller.assignLocalModel(item.specifier, to: .decisions, runtime: .auto)
+                    controller.closeOverlay(.modelPicker)
+                } label: {
+                    HStack(spacing: 8) {
+                        DecisionBackendPip(isRemoteAPI: false, isAssigned: true, palette: palette, size: 11)
+                        VStack(alignment: .leading, spacing: 1) {
+                            Text(item.title)
+                                .font(.caption.weight(isSelected ? .bold : .medium))
+                                .foregroundStyle(palette.ink)
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                            Text("superfluid:\(item.title)")
+                                .font(.system(size: 9, design: .monospaced))
+                                .foregroundStyle(palette.inkSecondary)
+                                .lineLimit(1)
+                        }
+                        Spacer(minLength: 4)
+                        if isSelected {
+                            Image(systemName: "checkmark")
+                                .font(.system(size: 9.5, weight: .bold))
+                                .foregroundStyle(palette.coral)
+                        }
+                    }
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 6)
+                    .tactileRaised(palette, cornerRadius: 12)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+            }
+        }
+
+        sectionHeader("REMOTE DECISION APIS")
+        if controller.remoteAPIProfiles.isEmpty {
+            Text("No remote API profiles configured.")
+                .font(.caption2)
+                .foregroundStyle(palette.inkMuted)
+                .padding(.vertical, 4)
+        } else {
+            ForEach(controller.remoteAPIProfiles) { profile in
+                let isSelected = decisionSlot.remoteProfileID == profile.id
+                Button {
+                    controller.assignRemoteProfileToDecisions(profile.id)
+                    controller.closeOverlay(.modelPicker)
+                } label: {
+                    HStack(spacing: 8) {
+                        DecisionBackendPip(isRemoteAPI: true, isAssigned: true, palette: palette, size: 11)
+                        VStack(alignment: .leading, spacing: 1) {
+                            Text(profile.name)
+                                .font(.caption.weight(isSelected ? .bold : .medium))
+                                .foregroundStyle(palette.ink)
+                                .lineLimit(1)
+                            Text("\(profile.hostDisplay)\(profile.model.isEmpty ? "" : " · \(profile.model)")")
+                                .font(.system(size: 9, design: .monospaced))
+                                .foregroundStyle(palette.inkSecondary)
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                        }
+                        Spacer(minLength: 4)
+                        if isSelected {
+                            Image(systemName: "checkmark")
+                                .font(.system(size: 9.5, weight: .bold))
+                                .foregroundStyle(palette.coral)
+                        }
+                    }
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 6)
+                    .tactileRaised(palette, cornerRadius: 12)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+            }
+        }
+    }
+
+    private func quickDecisionLocalChoices() -> [(specifier: String, title: String)] {
+        var seen = Set<String>()
+        var result: [(specifier: String, title: String)] = []
+        if let assigned = controller.draftConfig.roleSlots[.decisions]?.localModelSpecifier, !assigned.isEmpty {
+            let short = assigned.split(separator: "/").last.map(String.init) ?? assigned
+            if seen.insert(assigned).inserted {
+                result.append((assigned, short))
+            }
+        }
+        if let inf = controller.draftConfig.roleSlots[.inference]?.localModelSpecifier, !inf.isEmpty {
+            let short = inf.split(separator: "/").last.map(String.init) ?? inf
+            if seen.insert(inf).inserted {
+                result.append((inf, short))
+            }
+        }
+        for dl in controller.catalogResponse.downloaded {
+            if seen.insert(dl.id).inserted {
+                result.append((dl.id, dl.displayName))
+            }
+        }
+        for local in controller.localModels {
+            if seen.insert(local.path).inserted {
+                result.append((local.path, local.displayName))
+            }
+        }
+        return result
     }
 
     private func sectionHeader(_ title: String) -> some View {
@@ -1497,6 +1765,9 @@ struct LogsPopover: View {
         VStack(alignment: .leading, spacing: 4) {
             actionRow("Serve Log", icon: "doc.text") {
                 controller.openInFinder(controller.serveLogURL)
+            }
+            actionRow("JEV Gateway Log (:8096)", icon: "bolt.horizontal.circle") {
+                controller.openInFinder(controller.jevGatewayLogURL)
             }
             actionRow("Superfluid Sessions Folder", icon: "folder") {
                 controller.openInFinder(controller.superfluidSessionsURL)

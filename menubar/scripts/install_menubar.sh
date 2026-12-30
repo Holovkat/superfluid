@@ -32,6 +32,12 @@ cp "$root_dir/Resources/AppIcon.icns" "$app_dir/Contents/Resources/AppIcon.icns"
 if [[ -f "$root_dir/Resources/SuperfluidWave.svg" ]]; then
   cp "$root_dir/Resources/SuperfluidWave.svg" "$app_dir/Contents/Resources/SuperfluidWave.svg"
 fi
+if [[ -d "$root_dir/Resources/jev" ]]; then
+  rm -rf "$app_dir/Contents/Resources/jev"
+  mkdir -p "$app_dir/Contents/Resources/jev"
+  rsync -a --exclude='__pycache__' --exclude='*.pyc' --exclude='.DS_Store' \
+    "$root_dir/Resources/jev/" "$app_dir/Contents/Resources/jev/"
+fi
 chmod +x "$app_dir/Contents/MacOS/SuperfluidMenuBar"
 
 /usr/bin/codesign --force --deep --sign - --identifier "$bundle_id" "$app_dir"

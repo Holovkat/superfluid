@@ -1,5 +1,45 @@
 import Foundation
 
+// MARK: - Live Model Control Payloads (`/v1/models`)
+
+public struct LoadedModelInfo: Codable, Equatable, Hashable, Sendable, Identifiable {
+    public let id: String
+    public let object: String?
+    public let ownedBy: String?
+    public let runtime: String?
+    public let loaded: Bool?
+    public let created: Int?
+
+    enum CodingKeys: String, CodingKey {
+        case id
+        case object
+        case ownedBy = "owned_by"
+        case runtime
+        case loaded
+        case created
+    }
+
+    public init(
+        id: String,
+        object: String? = "model",
+        ownedBy: String? = nil,
+        runtime: String? = nil,
+        loaded: Bool? = true,
+        created: Int? = nil
+    ) {
+        self.id = id
+        self.object = object
+        self.ownedBy = ownedBy
+        self.runtime = runtime
+        self.loaded = loaded
+        self.created = created
+    }
+}
+
+private struct LoadedModelsListResponse: Decodable {
+    let data: [LoadedModelInfo]
+}
+
 // MARK: - HTTP Client for Live Superfluid Endpoints
 
 public struct SuperfluidHTTPClient: Sendable {
@@ -11,6 +51,116 @@ public struct SuperfluidHTTPClient: Sendable {
         config.timeoutIntervalForResource = timeoutSeconds * 2
         config.waitsForConnectivity = false
         self.session = URLSession(configuration: config)
+    }
+
+    private static func makeBaseURL(host: String, port: Int) throws -> URL {
+        let cleanHost = host.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanHost.isEmpty, let url = URL(string: "http://\(cleanHost):\(port)") else {
+            throw URLError(.badURL)
+        }
+        return url
+    }
+
+    public func fetchLoadedModels(
+        host: String,
+        port: Int,
+        apiKey: String? = nil
+    ) async throws -> [LoadedModelInfo] {
+        let baseURL = try Self.makeBaseURL(host: host, port: port)
+        return try await fetchLoadedModels(baseURL: baseURL, apiKey: apiKey)
+    }
+
+    public func fetchLoadedModels(
+        baseURL: URL,
+        apiKey: String? = nil
+    ) async throws -> [LoadedModelInfo] {
+        var request = URLRequest(url: baseURL.resolvePath("v1/models"))
+        request.cachePolicy = .reloadIgnoringLocalAndRemoteCacheData
+        if let apiKey, !apiKey.isEmpty {
+            request.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
+        }
+        let (data, response) = try await session.data(for: request)
+        guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
+            throw URLError(.badServerResponse)
+        }
+        return try JSONDecoder().decode(LoadedModelsListResponse.self, from: data).data
+    }
+
+    public func loadModel(
+        _ model: String,
+        runtime: RuntimeChoice? = nil,
+        host: String,
+        port: Int,
+        apiKey: String? = nil
+    ) async throws {
+        let baseURL = try Self.makeBaseURL(host: host, port: port)
+        try await loadModel(model, runtime: runtime, baseURL: baseURL, apiKey: apiKey)
+    }
+
+    public func loadModel(
+        _ model: String,
+        runtime: RuntimeChoice? = nil,
+        baseURL: URL,
+        apiKey: String? = nil
+    ) async throws {
+        var request = URLRequest(url: baseURL.resolvePath("v1/models/load"))
+        request.httpMethod = "POST"
+        request.cachePolicy = .reloadIgnoringLocalAndRemoteCacheData
+        request.timeoutInterval = 120
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        if let apiKey, !apiKey.isEmpty {
+            request.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
+        }
+        var payload: [String: String] = ["model": model]
+        if let runtime, runtime != .auto {
+            payload["runtime"] = runtime.rawValue
+        }
+        request.httpBody = try JSONEncoder().encode(payload)
+        let (data, response) = try await session.data(for: request)
+        guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
+            let code = (response as? HTTPURLResponse)?.statusCode ?? -1
+            let snippet = String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            throw NSError(
+                domain: "SuperfluidHTTPClient",
+                code: code,
+                userInfo: [NSLocalizedDescriptionKey: snippet.isEmpty ? "Load model failed (HTTP \(code))." : snippet]
+            )
+        }
+    }
+
+    public func unloadModel(
+        _ model: String,
+        host: String,
+        port: Int,
+        apiKey: String? = nil
+    ) async throws {
+        let baseURL = try Self.makeBaseURL(host: host, port: port)
+        try await unloadModel(model, baseURL: baseURL, apiKey: apiKey)
+    }
+
+    public func unloadModel(
+        _ model: String,
+        baseURL: URL,
+        apiKey: String? = nil
+    ) async throws {
+        var request = URLRequest(url: baseURL.resolvePath("v1/models/unload"))
+        request.httpMethod = "POST"
+        request.cachePolicy = .reloadIgnoringLocalAndRemoteCacheData
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        if let apiKey, !apiKey.isEmpty {
+            request.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
+        }
+        request.httpBody = try JSONEncoder().encode(["model": model])
+        let (data, response) = try await session.data(for: request)
+        guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
+            let code = (response as? HTTPURLResponse)?.statusCode ?? -1
+            let snippet = String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            throw NSError(
+                domain: "SuperfluidHTTPClient",
+                code: code,
+                userInfo: [NSLocalizedDescriptionKey: snippet.isEmpty ? "Unload model failed (HTTP \(code))." : snippet]
+            )
+        }
     }
 
     public func fetchHealth(baseURL: URL) async throws -> HealthResponse {

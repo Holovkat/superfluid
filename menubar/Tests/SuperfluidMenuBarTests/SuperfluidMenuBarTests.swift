@@ -832,4 +832,376 @@ final class SuperfluidMenuBarTests: XCTestCase {
         XCTAssertFalse(joinedNode.isDialed)
         XCTAssertEqual(joinedNode.kvOccupancyPercent, 0.0, accuracy: 0.001)
     }
+
+    // MARK: - Role Slots, Backward-Compatible ServerConfig & Multi-Model CLI
+
+    func testServerConfigBackwardCompatibleDecodingAndRoleSlotSync() throws {
+        // Legacy ServerConfig JSON without `roleSlots` or `idleTimeoutSeconds`
+        let legacyJSON = """
+        {
+          "model": "basecompute/Qwen4-35B-A3B:default-q4",
+          "host": "127.0.0.1",
+          "port": 8453,
+          "runtime": "auto",
+          "maxBatch": 2
+        }
+        """
+        let decoded = try JSONDecoder().decode(ServerConfig.self, from: Data(legacyJSON.utf8))
+        XCTAssertEqual(decoded.model, "basecompute/Qwen4-35B-A3B:default-q4")
+        XCTAssertEqual(decoded.idleTimeoutSeconds, 300)
+        XCTAssertEqual(
+            decoded.roleSlots[.inference],
+            .localSuperfluid(model: "basecompute/Qwen4-35B-A3B:default-q4", runtime: .auto, residency: .pinned)
+        )
+        XCTAssertFalse(decoded.hasOnDemandLocalSlots)
+        XCTAssertNil(decoded.assignedLocalDecisionModel)
+
+        // Two-way sync between `model`/`runtime` and `roleSlots[.inference]`
+        var config = decoded
+        config.model = "mlx-community/Qwen3-8B-4bit"
+        config.runtime = .mlx
+        XCTAssertEqual(
+            config.roleSlots[.inference],
+            .localSuperfluid(model: "mlx-community/Qwen3-8B-4bit", runtime: .mlx, residency: .pinned)
+        )
+
+        config.roleSlots[.inference] = .localSuperfluid(
+            model: "dwightf/gemma-3-4b-it-4bit",
+            runtime: .mlx,
+            residency: .pinned
+        )
+        XCTAssertEqual(config.model, "dwightf/gemma-3-4b-it-4bit")
+        XCTAssertEqual(config.runtime, .mlx)
+
+        config.roleSlots[.decisions] = .localSuperfluid(
+            model: "mlx-community/LFM2-1.2B-8bit",
+            runtime: .mlx,
+            residency: .pinned
+        )
+        config.roleSlots[.vision] = .localSuperfluid(
+            model: "mlx-community/Qwen2.5-VL-7B-4bit",
+            runtime: .mlx,
+            residency: .onDemand
+        )
+        config.idleTimeoutSeconds = 420
+
+        XCTAssertEqual(config.assignedLocalDecisionModel, "mlx-community/LFM2-1.2B-8bit")
+        XCTAssertTrue(config.hasOnDemandLocalSlots)
+        XCTAssertEqual(config.pinnedLocalModels.map(\.model), [
+            "dwightf/gemma-3-4b-it-4bit",
+            "mlx-community/LFM2-1.2B-8bit"
+        ])
+
+        // Full Codable round-trip
+        let encoded = try JSONEncoder().encode(config)
+        let roundTripped = try JSONDecoder().decode(ServerConfig.self, from: encoded)
+        XCTAssertEqual(roundTripped, config)
+        XCTAssertEqual(roundTripped.idleTimeoutSeconds, 420)
+        XCTAssertEqual(roundTripped.assignedLocalDecisionModel, "mlx-community/LFM2-1.2B-8bit")
+    }
+
+    func testMultiModelCLIArgumentsPinnedDeduplicationAndIdleTimeout() {
+        var config = ServerConfig(
+            model: "basecompute/Qwen4-35B-A3B:default-q4",
+            host: "127.0.0.1",
+            port: 8453,
+            maxBatch: 4,
+            speculate: .off,
+            kvBits: .q8,
+            runtime: .auto,
+            idleTimeoutSeconds: 450
+        )
+        // Pin a distinct local decision model with explicit runtime + a duplicate pinned slot + an on-demand vision slot
+        config.roleSlots[.decisions] = .localSuperfluid(
+            model: "dwightf/lfm-decision-3b",
+            runtime: .mlx,
+            residency: .pinned
+        )
+        config.roleSlots[.stt] = .localSuperfluid(
+            model: "basecompute/Qwen4-35B-A3B:default-q4", // duplicate of primary inference -> must deduplicate
+            runtime: .auto,
+            residency: .pinned
+        )
+        config.roleSlots[.vision] = .localSuperfluid(
+            model: "mlx-community/Qwen2.5-VL-7B-4bit",
+            runtime: .mlx,
+            residency: .onDemand
+        )
+
+        let args = CLIArgumentBuilder.serveArguments(for: config)
+        XCTAssertEqual(args[0], "serve")
+        XCTAssertEqual(args[1], "--model")
+        XCTAssertEqual(args[2], "basecompute/Qwen4-35B-A3B:default-q4")
+        XCTAssertEqual(args[3], "--model")
+        XCTAssertEqual(args[4], "dwightf/lfm-decision-3b")
+
+        // Ensure deduplicated (only two `--model` flags total)
+        let modelFlagCount = args.filter { $0 == "--model" }.count
+        XCTAssertEqual(modelFlagCount, 2)
+
+        // Ensure per-slot runtime override `<model>=<runtime>` is emitted
+        if let rtIdx = args.firstIndex(of: "--runtime") {
+            XCTAssertEqual(args[rtIdx + 1], "dwightf/lfm-decision-3b=mlx")
+        } else {
+            XCTFail("Expected --runtime <model>=<runtime> flag")
+        }
+
+        // Ensure `--idle-timeout 450` is emitted
+        if let idleIdx = args.firstIndex(of: "--idle-timeout") {
+            XCTAssertEqual(args[idleIdx + 1], "450")
+        } else {
+            XCTFail("Expected --idle-timeout flag for multi-model / on-demand config")
+        }
+
+        // Single primary model + on-demand vision slot should also emit `--idle-timeout`
+        var onDemandOnly = ServerConfig(
+            model: "basecompute/Qwen4-35B-A3B:default-q4",
+            idleTimeoutSeconds: 180
+        )
+        onDemandOnly.roleSlots[.vision] = .localSuperfluid(
+            model: "mlx-community/Qwen2.5-VL-7B-4bit",
+            runtime: .auto,
+            residency: .onDemand
+        )
+        let onDemandArgs = CLIArgumentBuilder.buildServeArguments(for: onDemandOnly)
+        XCTAssertTrue(onDemandArgs.contains("--idle-timeout"))
+        XCTAssertTrue(onDemandArgs.contains("180"))
+    }
+
+    // MARK: - JevStore Round-Trip & Unknown Field Preservation
+
+    func testJevStoreRoundTripPreservesUnknownFieldsAndPermissions() throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("superfluid-jev-store-test-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let store = JevStore(baseDirectory: tempDir)
+        let fm = FileManager.default
+
+        // 1. Seed `.secure/typesafe.json` with extra unknown fields
+        try fm.createDirectory(at: store.secureDirectoryURL, withIntermediateDirectories: true)
+        let initialTypesafe = """
+        {
+          "configs": [
+            {
+              "id": "typesafe-primary",
+              "name": "TypeSafe Primary",
+              "endpoint": "https://api.typesafe.ai/v1/systemone",
+              "api_key": "sk-initial",
+              "model": "jev-latest",
+              "protocol": "typesafe",
+              "enabled": true,
+              "organization_id": "org-keep-me",
+              "workbench_question_batch_size": 12
+            },
+            {
+              "id": "openai-custom",
+              "name": "OpenAI Custom",
+              "base_url": "https://api.openai.com/v1",
+              "api_key": "sk-openai",
+              "model": "gpt-6-luna",
+              "image_input": true
+            }
+          ],
+          "schema_version": 2
+        }
+        """
+        try Data(initialTypesafe.utf8).write(to: store.typesafeURL)
+
+        let loadedProfiles = store.loadRemoteProfiles()
+        XCTAssertEqual(loadedProfiles.count, 2)
+        XCTAssertEqual(loadedProfiles[0].baseURL, "https://api.typesafe.ai/v1/systemone")
+        XCTAssertEqual(loadedProfiles[1].baseURL, "https://api.openai.com/v1")
+        XCTAssertTrue(loadedProfiles[1].enabled)
+
+        // Update existing profile and verify unknown fields + 0600 permissions are preserved
+        var updatedPrimary = loadedProfiles[0]
+        updatedPrimary.model = "jev-1.16.0"
+        updatedPrimary.apiKey = "sk-rotated"
+        try store.upsertRemoteProfile(updatedPrimary)
+
+        let attrs = try fm.attributesOfItem(atPath: store.typesafeURL.path)
+        XCTAssertEqual((attrs[.posixPermissions] as? NSNumber)?.intValue, 0o600)
+
+        let rawTypesafe = try JSONSerialization.jsonObject(with: Data(contentsOf: store.typesafeURL)) as? [String: Any]
+        XCTAssertEqual(rawTypesafe?["schema_version"] as? Int, 2)
+        let rows = try XCTUnwrap(rawTypesafe?["configs"] as? [[String: Any]])
+        let primaryRow = try XCTUnwrap(rows.first(where: { ($0["id"] as? String) == "typesafe-primary" }))
+        XCTAssertEqual(primaryRow["model"] as? String, "jev-1.16.0")
+        XCTAssertEqual(primaryRow["api_key"] as? String, "sk-rotated")
+        XCTAssertEqual(primaryRow["organization_id"] as? String, "org-keep-me")
+        XCTAssertEqual(primaryRow["workbench_question_batch_size"] as? Int, 12)
+
+        // Add and delete a new profile
+        let extra = RemoteAPIProfile(
+            id: "temp-profile",
+            name: "Temp",
+            baseURL: "https://example.com/v1/decisions",
+            apiKey: "sk-temp",
+            model: "demo-1"
+        )
+        try store.upsertRemoteProfile(extra)
+        XCTAssertEqual(store.loadRemoteProfiles().count, 3)
+        try store.deleteRemoteProfile(id: "temp-profile")
+        XCTAssertEqual(store.loadRemoteProfiles().count, 2)
+
+        // 2. Seed `rates.json` and verify round-trip
+        let initialRates = """
+        {
+          "rates": {
+            "jev-1.16.0": { "input_per_mtok": 0.042, "output_per_mtok": 0.0 }
+          },
+          "currency": "USD"
+        }
+        """
+        try Data(initialRates.utf8).write(to: store.ratesURL)
+        let loadedRates = store.loadRates()
+        XCTAssertEqual(loadedRates["jev-1.16.0"]?.inputPerMillion ?? -1, 0.042, accuracy: 0.0001)
+
+        try store.upsertRate(forKey: "gpt-6-luna", rate: ModelRateCard(inputPerMillion: 0.10, outputPerMillion: 0.25))
+        let reloadedRates = store.loadRates()
+        XCTAssertEqual(reloadedRates["gpt-6-luna"]?.inputPerMillion ?? -1, 0.10, accuracy: 0.0001)
+        XCTAssertEqual(reloadedRates["gpt-6-luna"]?.outputPerMillion ?? -1, 0.25, accuracy: 0.0001)
+        let rawRates = try JSONSerialization.jsonObject(with: Data(contentsOf: store.ratesURL)) as? [String: Any]
+        XCTAssertEqual(rawRates?["currency"] as? String, "USD")
+
+        // 3. Seed `settings.json` with legacy JEV keys and verify unknown keys are preserved
+        let initialSettings = """
+        {
+          "local_decision_model": "d1:3b",
+          "service_local_decisions": false,
+          "service_api_backend": "remote:typesafe-primary",
+          "selected_backend": "remote:typesafe-primary"
+        }
+        """
+        try Data(initialSettings.utf8).write(to: store.settingsURL)
+
+        var settings = store.loadSettings()
+        XCTAssertEqual(settings.selectedBackend, "remote:typesafe-primary")
+        XCTAssertTrue(settings.decisionCacheEnabled)
+        XCTAssertEqual(settings.decisionCacheTTLDays, 14)
+
+        settings.selectedBackend = "superfluid:basecompute/Qwen4-35B-A3B:default-q4"
+        settings.superfluidDecisionModel = "basecompute/Qwen4-35B-A3B:default-q4"
+        settings.fallbackToRemoteAPI = true
+        settings.fallbackRemoteProfileID = "typesafe-primary"
+        settings.decisionCacheEnabled = true
+        settings.decisionCacheTTLDays = 30
+        try store.saveSettings(settings)
+
+        let reloadedSettings = store.loadSettings()
+        XCTAssertEqual(reloadedSettings, settings)
+
+        let rawSettings = try JSONSerialization.jsonObject(with: Data(contentsOf: store.settingsURL)) as? [String: Any]
+        XCTAssertEqual(rawSettings?["local_decision_model"] as? String, "d1:3b")
+        XCTAssertEqual(rawSettings?["service_local_decisions"] as? Bool, false)
+        XCTAssertEqual(rawSettings?["service_api_backend"] as? String, "remote:typesafe-primary")
+    }
+
+    // MARK: - Metal Memory Headroom & Role Metadata
+
+    func testMetalMemoryHeadroomCalculationAndModelRoleMetadata() {
+        let gib: UInt64 = 1024 * 1024 * 1024
+        let physical64GB = 64 * gib
+        let used20GB = 20 * gib
+
+        // Known size + heuristic size + duplicate deduplication
+        let headroom = MetalMemoryHeadroom.calculate(
+            physicalMemoryBytes: physical64GB,
+            systemUsedBytes: used20GB,
+            pinnedModels: [
+                "basecompute/Qwen4-35B-A3B:default-q4",
+                "basecompute/Qwen4-35B-A3B:default-q4", // duplicate should not double-count
+                "LiquidAI/LFM3-1.7B-MLX-8bit"
+            ],
+            knownModelSizes: [
+                "basecompute/Qwen4-35B-A3B:default-q4": 20 * gib
+            ]
+        )
+
+        XCTAssertEqual(headroom.gpuBudgetGB, 48.0, accuracy: 0.01)
+        XCTAssertEqual(headroom.systemUsedGB, 20.0, accuracy: 0.01)
+        // 20 GiB * 1.15 = 23 GiB + (~1.7B * 1.08 * 1.15 ~= 1.97 GiB) ~= 24.97 GiB
+        XCTAssertGreaterThan(headroom.estimatedPinnedModelsGB, 24.0)
+        XCTAssertLessThan(headroom.estimatedPinnedModelsGB, 27.0)
+        XCTAssertFalse(headroom.isOverBudget)
+        XCTAssertGreaterThan(headroom.availableHeadroomGB, 21.0)
+
+        // Heuristic footprint for 35B q4 without known size should be ~21 GiB
+        let est35B = Double(MetalMemoryHeadroom.estimatedModelFootprintBytes(for: "Qwen4-35B-A3B-Q4_K_M")) / Double(gib)
+        XCTAssertGreaterThan(est35B, 18.0)
+        XCTAssertLessThan(est35B, 26.0)
+
+        // Over-budget detection
+        let over = MetalMemoryHeadroom.calculate(
+            physicalMemoryBytes: 32 * gib,
+            systemUsedBytes: 10 * gib,
+            pinnedModels: ["huge-model"],
+            knownModelSizes: ["huge-model": 30 * gib]
+        )
+        XCTAssertEqual(over.gpuBudgetGB, 24.0, accuracy: 0.01)
+        XCTAssertTrue(over.isOverBudget)
+        XCTAssertEqual(over.availableHeadroomBytes, 0)
+
+        // Role metadata invariants
+        XCTAssertEqual(ModelRole.allCases.count, 6)
+        XCTAssertTrue(ModelRole.inference.isPhase1Native)
+        XCTAssertTrue(ModelRole.decisions.isPhase1Native)
+        XCTAssertTrue(ModelRole.vision.isPhase1Native)
+        XCTAssertTrue(ModelRole.stt.isPhase1Native)
+        XCTAssertFalse(ModelRole.tts.isPhase1Native)
+        XCTAssertFalse(ModelRole.image.isPhase1Native)
+        XCTAssertEqual(ModelRole.inference.defaultResidency, .pinned)
+        XCTAssertEqual(ModelRole.decisions.defaultResidency, .pinned)
+        XCTAssertEqual(ModelRole.vision.defaultResidency, .onDemand)
+        XCTAssertEqual(ModelRole.stt.defaultResidency, .onDemand)
+    }
+
+    func testJevGatewayProviderParsingPrefersBackendIDAndNormalizesRemotePrefix() throws {
+        let json = """
+        {
+          "selected_backend": "remote:ts-fallback",
+          "providers": [
+            {
+              "id": "ts-fallback",
+              "backend_id": "remote:ts-fallback",
+              "kind": "remote",
+              "available": true,
+              "name": "TypeSafe Fallback",
+              "model": "jev-latest"
+            },
+            {
+              "id": "legacy-remote-no-backend-id",
+              "kind": "remote",
+              "available": true,
+              "name": "Legacy Remote Row"
+            },
+            {
+              "id": "superfluid:basecompute/Qwen4-35B-A3B:default-q4",
+              "backend_id": "superfluid:basecompute/Qwen4-35B-A3B:default-q4",
+              "kind": "superfluid",
+              "available": true,
+              "name": "Qwen4 Local"
+            },
+            {
+              "id": "ollama:d1:3b",
+              "kind": "legacy",
+              "available": true,
+              "name": "Ollama D1"
+            }
+          ]
+        }
+        """
+
+        let providers = try JevGatewayClient.parseProviders(from: Data(json.utf8))
+        XCTAssertEqual(providers.count, 4)
+        XCTAssertEqual(providers[0].id, "remote:ts-fallback")
+        XCTAssertEqual(providers[0].kind, "remote")
+        XCTAssertEqual(providers[1].id, "remote:legacy-remote-no-backend-id")
+        XCTAssertEqual(providers[1].kind, "remote")
+        XCTAssertEqual(providers[2].id, "superfluid:basecompute/Qwen4-35B-A3B:default-q4")
+        XCTAssertEqual(providers[2].kind, "superfluid")
+        XCTAssertEqual(providers[3].id, "ollama:d1:3b")
+        XCTAssertEqual(providers[3].kind, "legacy")
+    }
 }

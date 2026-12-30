@@ -5,21 +5,19 @@ import SwiftUI
 
 public enum StudioTab: String, CaseIterable, Identifiable, Sendable {
     case overview = "Overview"
+    case models = "Models"
     case fleet = "Fleet"
     case charts = "Charts"
-    case catalog = "Catalog"
-    case folders = "Folders"
-    case parameters = "Params & Runtimes"
+    case parameters = "Parameters"
 
     public var id: String { rawValue }
 
     public var icon: String {
         switch self {
         case .overview: "square.grid.2x2"
+        case .models: "square.stack.3d.down.right"
         case .fleet: "point.3.connected.trianglepath.dotted"
         case .charts: "waveform.path.ecg"
-        case .catalog: "square.stack.3d.down.right"
-        case .folders: "folder.badge.gearshape"
         case .parameters: "slider.horizontal.3"
         }
     }
@@ -44,6 +42,28 @@ public enum ChartTimeRange: String, CaseIterable, Identifiable, Sendable {
 public enum MenuPopoverSlot: Sendable {
     case modelPicker
     case logs
+}
+
+public enum ModelsSubTab: String, CaseIterable, Identifiable, Sendable {
+    case roleSlots = "Role Slots"
+    case library = "Library"
+
+    public var id: String { rawValue }
+}
+
+public enum LibrarySource: String, CaseIterable, Identifiable, Sendable {
+    case localFolders = "Local Folders"
+    case hubCatalog = "Hub Catalog"
+    case remoteAPIs = "Remote APIs"
+
+    public var id: String { rawValue }
+}
+
+public enum ChartsSubTab: String, CaseIterable, Identifiable, Sendable {
+    case inference = "Inference"
+    case decisionsCache = "Decisions & Cache"
+
+    public var id: String { rawValue }
 }
 
 @MainActor
@@ -102,6 +122,10 @@ final class ServiceController: NSObject, ObservableObject {
     @Published private(set) var runtimeInstallError: String?
 
     @Published var selectedStudioTab: StudioTab = .overview
+    @Published var modelsSubTab: ModelsSubTab = .roleSlots
+    @Published var librarySource: LibrarySource = .localFolders
+    @Published var chartsSubTab: ChartsSubTab = .inference
+    @Published var expandedRoleSlot: ModelRole? = .decisions
     @Published var studioSearchQuery: String = ""
     @Published var appearanceMode: AppearanceMode
     @Published var launchAtLogin: Bool = LoginItemManager.isEnabled
@@ -110,11 +134,27 @@ final class ServiceController: NSObject, ObservableObject {
     @Published private(set) var copiedModelName: String?
     @Published var lastServeLogTail: String = ""
 
+    // Multi-Model & Absorbed JEV Decision Gateway State
+    @Published private(set) var loadedModels: [LoadedModelInfo] = []
+    @Published private(set) var jevGatewayState: DecisionGatewayOwnerState = .stopped
+    @Published private(set) var jevHealth: DecisionGatewayHealth?
+    @Published private(set) var jevProviders: [DecisionProviderInfo] = []
+    @Published var jevSettings: JevSettingsSnapshot
+    @Published private(set) var remoteAPIProfiles: [RemoteAPIProfile] = []
+    @Published private(set) var modelRateCards: [String: ModelRateCard] = [:]
+    @Published private(set) var decisionCacheStats: DecisionCacheStats?
+    @Published private(set) var decisionAnalytics: DecisionAnalyticsSummary?
+    @Published private(set) var lastDecisionProbe: DecisionProbeResult?
+    @Published private(set) var isRunningDecisionProbe: Bool = false
+    @Published var decisionError: String?
+
     /// Runtime installation confirmation prompt when pulling a model whose runtime is not yet installed.
     @Published var pendingRuntimeInstallPrompt: (runtimeID: String, modelSpecifier: String)?
 
     // MARK: - Internal Handles
 
+    let jevStore = JevStore()
+    private let jevClient = JevGatewayClient()
     private let httpClient = SuperfluidHTTPClient()
     private let hfHubClient = HuggingFaceHubClient()
     private let telemetryStore = TelemetryStore()
@@ -125,6 +165,10 @@ final class ServiceController: NSObject, ObservableObject {
     private var managedProcess: Process?
     private var managedPID: Int32?
     private var serveLogHandle: FileHandle?
+    private var managedJevProcess: Process?
+    private var managedJevPID: Int32?
+    private var jevLogHandle: FileHandle?
+    private var appTerminationObserver: NSObjectProtocol?
     private var pollingTask: Task<Void, Never>?
     private var tickCounter: Int = 0
     private var hasAdoptedInitialServer = false
@@ -301,16 +345,150 @@ final class ServiceController: NSObject, ObservableObject {
         return adoptedInfo?.pid
     }
 
+    var metalHeadroom: MetalMemoryHeadroom {
+        var knownSizes: [String: UInt64] = [:]
+        for item in catalogResponse.downloaded {
+            if item.size > 0 {
+                knownSizes[item.id] = UInt64(item.size)
+                if let served = item.servedName, !served.isEmpty {
+                    knownSizes[served] = UInt64(item.size)
+                }
+            }
+        }
+        for local in localModels where local.sizeBytes > 0 {
+            knownSizes[local.path] = UInt64(local.sizeBytes)
+            knownSizes[local.displayName] = UInt64(local.sizeBytes)
+        }
+        let budgetBytes = UInt64(max(metalMemoryBudgetGB, 1.0) * 1024.0 * 1024.0 * 1024.0)
+        return MetalMemoryHeadroom.calculate(
+            physicalMemoryBytes: systemMemory.totalBytes,
+            systemUsedBytes: systemMemory.usedBytes,
+            pinnedModels: draftConfig.pinnedLocalModels.map(\.model),
+            knownModelSizes: knownSizes,
+            explicitGPUBudgetBytes: budgetBytes
+        )
+    }
+
+    var activeDecisionSummary: String {
+        if let slot = draftConfig.roleSlots[.decisions], slot.isAssigned {
+            switch slot {
+            case .localSuperfluid(let model, _, _):
+                return model
+            case .remoteAPI(let profileID):
+                if let profile = remoteAPIProfiles.first(where: { $0.id == profileID }) {
+                    return profile.name
+                }
+                return profileID
+            case .legacyJev(let backendID):
+                return backendID
+            case .sidecarAdapter(let name, let endpoint):
+                return name.isEmpty ? endpoint : name
+            case .unassigned:
+                break
+            }
+        }
+        let selected = jevSettings.selectedBackend.trimmingCharacters(in: .whitespacesAndNewlines)
+        if selected.hasPrefix("remote:") {
+            let profileID = String(selected.dropFirst("remote:".count))
+            if let profile = remoteAPIProfiles.first(where: { $0.id == profileID }) {
+                return profile.name
+            }
+            return profileID
+        }
+        if selected.hasPrefix("superfluid:") {
+            return String(selected.dropFirst("superfluid:".count))
+        }
+        return selected.isEmpty ? "Unassigned" : selected
+    }
+
+    var isDecisionUsingRemoteAPI: Bool {
+        if let slot = draftConfig.roleSlots[.decisions], slot.isAssigned {
+            return slot.isRemoteAPI
+        }
+        return jevSettings.selectedBackend.hasPrefix("remote:")
+    }
+
+    func isModelLoaded(_ specifier: String) -> Bool {
+        let trimmed = specifier.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return false }
+        let lower = trimmed.lowercased()
+        let baseWithoutQuant = lower.split(separator: ":").first.map(String.init) ?? lower
+
+        for item in loadedModels {
+            if item.loaded == false { continue }
+            let itemLower = item.id.lowercased()
+            if itemLower == lower || itemLower == baseWithoutQuant {
+                return true
+            }
+            let itemBase = itemLower.split(separator: ":").first.map(String.init) ?? itemLower
+            if itemBase == baseWithoutQuant {
+                return true
+            }
+        }
+        if state.isRunning, let propModel = props?.activeModelName?.lowercased(), !propModel.isEmpty {
+            if propModel == lower || propModel == baseWithoutQuant {
+                return true
+            }
+        }
+        return false
+    }
+
+    func fleetNodeNames(serving specifier: String) -> [String] {
+        let trimmed = specifier.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return [] }
+        let lower = trimmed.lowercased()
+        let baseWithoutQuant = lower.split(separator: ":").first.map(String.init) ?? lower
+
+        return fleetNodes.filter { node in
+            guard node.up else { return false }
+            return node.models.contains { model in
+                let mLower = model.lowercased()
+                let mBase = mLower.split(separator: ":").first.map(String.init) ?? mLower
+                return mLower == lower || mLower == baseWithoutQuant || mBase == baseWithoutQuant
+            }
+        }.map(\.shortName)
+    }
+
+    var jevGatewayLogURL: URL {
+        FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("Library/Logs/Superfluid Menu Bar/jev-gateway.log")
+    }
+
     // MARK: - Init
 
     override init() {
         let hadSavedSettings = FileManager.default.fileExists(atPath: SettingsStore.settingsURL.path)
         let saved = SettingsStore.load()
-        self.draftConfig = saved.serverConfig
-        self.activeConfig = saved.serverConfig
+        let initialJevSettings = JevStore().loadSettings()
+        let initialRemoteProfiles = JevStore().loadRemoteProfiles()
+        let initialRateCards = JevStore().loadRates()
+
+        var hydratedConfig = saved.serverConfig
+        if hydratedConfig.roleSlots[.decisions] == nil || hydratedConfig.roleSlots[.decisions] == .unassigned {
+            let backend = initialJevSettings.selectedBackend.trimmingCharacters(in: .whitespacesAndNewlines)
+            if backend.hasPrefix("superfluid:") {
+                let model = String(backend.dropFirst("superfluid:".count))
+                if !model.isEmpty {
+                    hydratedConfig.roleSlots[.decisions] = .localSuperfluid(model: model, runtime: .auto, residency: .pinned)
+                }
+            } else if backend.hasPrefix("remote:") {
+                let profileID = String(backend.dropFirst("remote:".count))
+                if !profileID.isEmpty {
+                    hydratedConfig.roleSlots[.decisions] = .remoteAPI(profileID: profileID)
+                }
+            } else if !backend.isEmpty {
+                hydratedConfig.roleSlots[.decisions] = .legacyJev(backendID: backend)
+            }
+        }
+
+        self.draftConfig = hydratedConfig
+        self.activeConfig = hydratedConfig
         self.watchedFolders = saved.watchedFolders
         self.customModelPaths = saved.customModelPaths
         self.appearanceMode = saved.appearanceMode
+        self.jevSettings = initialJevSettings
+        self.remoteAPIProfiles = initialRemoteProfiles
+        self.modelRateCards = initialRateCards
         self.hasAdoptedInitialServer = hadSavedSettings
         super.init()
 
@@ -329,10 +507,21 @@ final class ServiceController: NSObject, ObservableObject {
         }
         bonjourBrowser.start()
 
+        appTerminationObserver = NotificationCenter.default.addObserver(
+            forName: NSApplication.willTerminateNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.terminateManagedJevGatewayIfOwned()
+            }
+        }
+
         refreshCatalog(forceRefresh: false)
         refreshRuntimes()
         scanLocalFolders()
         searchHuggingFace()
+        startJevGatewayIfNeeded()
         startPollingLoop()
     }
 
@@ -470,19 +659,20 @@ final class ServiceController: NSObject, ObservableObject {
 
             // Probe HTTP endpoints concurrently.
             let client = self.httpClient
-            let httpResult = await Task.detached(priority: .utility) { () -> (HealthResponse?, PropsResponse?, [SlotInfo], PrometheusMetrics?, [FleetNodeInfo]) in
+            let httpResult = await Task.detached(priority: .utility) { () -> (HealthResponse?, PropsResponse?, [SlotInfo], PrometheusMetrics?, [FleetNodeInfo], [LoadedModelInfo]) in
                 guard let health = try? await client.fetchHealth(baseURL: probeBaseURL) else {
-                    return (nil, nil, [], nil, [])
+                    return (nil, nil, [], nil, [], [])
                 }
                 async let propsTask = try? client.fetchProps(baseURL: probeBaseURL)
                 async let slotsTask = try? client.fetchSlots(baseURL: probeBaseURL)
                 async let metricsTask = try? client.fetchMetrics(baseURL: probeBaseURL)
                 async let fleetNodesTask = try? client.fetchFleetNodes(baseURL: probeBaseURL)
-                let (p, s, m, fn) = await (propsTask, slotsTask, metricsTask, fleetNodesTask)
-                return (health, p, s ?? [], m, fn ?? [])
+                async let loadedModelsTask = try? client.fetchLoadedModels(baseURL: probeBaseURL)
+                let (p, s, m, fn, lm) = await (propsTask, slotsTask, metricsTask, fleetNodesTask, loadedModelsTask)
+                return (health, p, s ?? [], m, fn ?? [], lm ?? [])
             }.value
 
-            let (fetchedHealth, fetchedProps, fetchedSlots, fetchedMetricsResult, fetchedNodes) = httpResult
+            let (fetchedHealth, fetchedProps, fetchedSlots, fetchedMetricsResult, fetchedNodes, fetchedLoadedModels) = httpResult
             let now = Date()
             self.lastChecked = now
             fetchedMetrics = fetchedMetricsResult
@@ -491,6 +681,7 @@ final class ServiceController: NSObject, ObservableObject {
                 self.health = fetchedHealth
                 self.props = fetchedProps
                 self.slots = fetchedSlots
+                self.loadedModels = fetchedLoadedModels
                 if let fetchedMetricsResult {
                     self.metrics = fetchedMetricsResult
                 }
@@ -535,6 +726,7 @@ final class ServiceController: NSObject, ObservableObject {
                 self.health = nil
                 self.props = nil
                 self.slots = []
+                self.loadedModels = []
                 self.fleetNodes = []
                 self.previousNodeDecodeCounts = [:]
                 self.selectedFleetNodeIndex = 0
@@ -598,8 +790,13 @@ final class ServiceController: NSObject, ObservableObject {
         let store = self.telemetryStore
         let shouldRefreshPulse = (self.tickCounter % 5 == 0) || self.pulseSnapshot == nil
         let shouldReloadHistorical = (self.tickCounter % 5 == 0) && self.selectedChartRange != .live5m
+        let shouldPollJev = (self.tickCounter % 3 == 0)
         let range = self.selectedChartRange
         self.tickCounter += 1
+
+        if shouldPollJev {
+            await self.pollJevGateway()
+        }
 
         let (newPulse, historicalSamples) = await Task.detached(priority: .utility) { () -> (TokenPulseSnapshot?, [TelemetrySample]?) in
             store.record(sample)
@@ -823,12 +1020,14 @@ final class ServiceController: NSObject, ObservableObject {
     /// Leaves `superfluid serve` completely untouched and quits only the menu bar UI.
     func quitMenuBarOnly() {
         pollingTask?.cancel()
+        terminateManagedJevGatewayIfOwned()
         NSApplication.shared.terminate(nil)
     }
 
     /// Gracefully stops the active `superfluid serve` process and then quits the menu bar app.
     func stopServerAndQuit() {
         pollingTask?.cancel()
+        terminateManagedJevGatewayIfOwned()
         guard let pid = currentRunningPID else {
             NSApplication.shared.terminate(nil)
             return
@@ -918,6 +1117,514 @@ final class ServiceController: NSObject, ObservableObject {
         draftConfig.apply(preset: preset)
         hasAdoptedInitialServer = true
         saveSettings()
+    }
+
+    // MARK: - Bundled JEV Decision Gateway Lifecycle & Single-Owner `:8096` Guard
+
+    func resolveBundledJevGatewayScript() -> URL? {
+        let fm = FileManager.default
+        if let bundleScript = Bundle.main.resourceURL?.appendingPathComponent("jev/jev_gateway.py"),
+           fm.fileExists(atPath: bundleScript.path) {
+            return bundleScript
+        }
+
+        var searchRoots: [URL] = []
+        if let execURL = Bundle.main.executableURL {
+            searchRoots.append(execURL.deletingLastPathComponent())
+        }
+        searchRoots.append(URL(fileURLWithPath: fm.currentDirectoryPath, isDirectory: true))
+
+        for start in searchRoots {
+            var cursor = start
+            for _ in 0..<8 {
+                let candidate1 = cursor.appendingPathComponent("menubar/Resources/jev/jev_gateway.py")
+                if fm.fileExists(atPath: candidate1.path) {
+                    return candidate1
+                }
+                let candidate2 = cursor.appendingPathComponent("Resources/jev/jev_gateway.py")
+                if fm.fileExists(atPath: candidate2.path) {
+                    return candidate2
+                }
+                let parent = cursor.deletingLastPathComponent()
+                if parent.path == cursor.path { break }
+                cursor = parent
+            }
+        }
+        return nil
+    }
+
+    func startJevGatewayIfNeeded() {
+        if let proc = managedJevProcess, proc.isRunning {
+            jevGatewayState = .runningManaged(pid: proc.processIdentifier)
+            return
+        }
+        guard jevGatewayState != .starting else { return }
+        jevGatewayState = .starting
+        decisionError = nil
+
+        let client = jevClient
+        let currentManagedPID = managedJevPID
+        Task { [weak self] in
+            guard let self else { return }
+            let ownerPID = await Task.detached(priority: .utility) {
+                JevStore.detectPort8096OwnerPID()
+            }.value
+
+            if let ownerPID, ownerPID != currentManagedPID {
+                self.jevGatewayState = .externalOwner(pid: ownerPID)
+                await self.pollJevGateway()
+                return
+            }
+
+            if let existingHealth = try? await client.fetchHealth(), existingHealth.isOK {
+                self.jevHealth = existingHealth
+                self.jevGatewayState = .externalOwner(pid: ownerPID ?? existingHealth.pid)
+                await self.pollJevGateway()
+                return
+            }
+
+            self.launchBundledJevGateway()
+        }
+    }
+
+    func startJevGateway() {
+        startJevGatewayIfNeeded()
+    }
+
+    func stopJevGateway() {
+        terminateManagedJevGatewayIfOwned()
+        if case .runningManaged = jevGatewayState {
+            jevGatewayState = .stopped
+        } else if case .starting = jevGatewayState {
+            jevGatewayState = .stopped
+        }
+    }
+
+    func restartJevGateway() {
+        terminateManagedJevGatewayIfOwned()
+        jevGatewayState = .stopped
+        Task { [weak self] in
+            try? await Task.sleep(for: .milliseconds(300))
+            self?.startJevGatewayIfNeeded()
+        }
+    }
+
+    func takeOverJevGateway() {
+        decisionError = nil
+        let knownExternalPID: Int32?
+        if case .externalOwner(let pid) = jevGatewayState {
+            knownExternalPID = pid
+        } else {
+            knownExternalPID = nil
+        }
+
+        jevGatewayState = .starting
+        Task { [weak self] in
+            guard let self else { return }
+            let targetPID = await Task.detached(priority: .userInitiated) { () -> Int32? in
+                let pid = knownExternalPID ?? JevStore.detectPort8096OwnerPID()
+                if let pid, pid > 0 {
+                    _ = Darwin.kill(pid, SIGTERM)
+                    for _ in 0..<20 {
+                        if Darwin.kill(pid, 0) != 0 { break }
+                        try? await Task.sleep(for: .milliseconds(100))
+                    }
+                }
+                return pid
+            }.value
+
+            if let targetPID, Darwin.kill(targetPID, 0) == 0 {
+                let msg = "External JEV gateway (PID \(targetPID)) did not exit after SIGTERM."
+                self.decisionError = msg
+                self.jevGatewayState = .externalOwner(pid: targetPID)
+                return
+            }
+            self.launchBundledJevGateway()
+        }
+    }
+
+    private func launchBundledJevGateway() {
+        guard let scriptURL = resolveBundledJevGatewayScript() else {
+            let msg = "Bundled jev_gateway.py not found in app resources."
+            jevGatewayState = .failed(msg)
+            decisionError = msg
+            return
+        }
+
+        do {
+            try FileManager.default.createDirectory(
+                at: jevGatewayLogURL.deletingLastPathComponent(),
+                withIntermediateDirectories: true
+            )
+            if !FileManager.default.fileExists(atPath: jevGatewayLogURL.path) {
+                FileManager.default.createFile(atPath: jevGatewayLogURL.path, contents: nil)
+            }
+            let logFile = try FileHandle(forWritingTo: jevGatewayLogURL)
+            try logFile.seekToEnd()
+            let header = "\n--- [\(ISO8601DateFormatter().string(from: Date()))] /usr/bin/python3 \(scriptURL.path) ---\n"
+            if let data = header.data(using: .utf8) {
+                logFile.write(data)
+            }
+            jevLogHandle = logFile
+
+            let process = Process()
+            process.executableURL = URL(fileURLWithPath: "/usr/bin/python3")
+            process.arguments = [scriptURL.path]
+
+            var env = ProcessInfo.processInfo.environment
+            let sfURL = (state.isRunning ? activeConfig.baseURL : draftConfig.baseURL).absoluteString
+            env["SUPERFLUID_URL"] = sfURL
+            env["JEV_DATA_DIR"] = jevStore.baseDirectory.path
+            env["JEV_SETTINGS_PATH"] = jevStore.settingsURL.path
+            env["TYPESAFE_SECURE_DIR"] = jevStore.secureDirectoryURL.path
+            env["JEV_ANALYTICS_DB"] = jevStore.baseDirectory
+                .appendingPathComponent("analytics", isDirectory: true)
+                .appendingPathComponent("requests.sqlite3", isDirectory: false).path
+            env["PYTHONUNBUFFERED"] = "1"
+            process.environment = env
+
+            process.standardOutput = logFile
+            process.standardError = logFile
+
+            process.terminationHandler = { [weak self] exited in
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    if self.managedJevProcess === exited {
+                        self.managedJevProcess = nil
+                        self.managedJevPID = nil
+                    }
+                    try? self.jevLogHandle?.close()
+                    self.jevLogHandle = nil
+
+                    if case .runningManaged = self.jevGatewayState {
+                        if exited.terminationStatus != 0 {
+                            self.jevGatewayState = .failed("Gateway exited (code \(exited.terminationStatus))")
+                        } else {
+                            self.jevGatewayState = .stopped
+                        }
+                    }
+                }
+            }
+
+            try process.run()
+            self.managedJevProcess = process
+            self.managedJevPID = process.processIdentifier
+            self.jevGatewayState = .runningManaged(pid: process.processIdentifier)
+            self.decisionError = nil
+
+            Task { [weak self] in
+                try? await Task.sleep(for: .milliseconds(600))
+                await self?.pollJevGateway()
+            }
+        } catch {
+            let msg = "Failed to start JEV gateway: \(error.localizedDescription)"
+            jevGatewayState = .failed(msg)
+            decisionError = msg
+        }
+    }
+
+    private func terminateManagedJevGatewayIfOwned() {
+        guard let proc = managedJevProcess else { return }
+        if proc.isRunning {
+            proc.terminate()
+        }
+        managedJevProcess = nil
+        managedJevPID = nil
+        try? jevLogHandle?.close()
+        jevLogHandle = nil
+    }
+
+    private func pollJevGateway() async {
+        let client = jevClient
+        let isManagedAlive = managedJevProcess?.isRunning == true
+        let managedPID = managedJevPID
+
+        let result = await Task.detached(priority: .utility) { () -> (
+            DecisionGatewayHealth?,
+            [DecisionProviderInfo]?,
+            DecisionCacheStats?,
+            DecisionAnalyticsSummary?,
+            Int32?
+        ) in
+            let health = try? await client.fetchHealth()
+            if health == nil {
+                let ownerPID = JevStore.detectPort8096OwnerPID()
+                return (nil, nil, nil, nil, ownerPID)
+            }
+            async let providersTask = try? client.fetchProviders()
+            async let cacheTask = try? client.fetchCacheStats()
+            async let analyticsTask = try? client.fetchAnalyticsSummary()
+            let (providers, cache, analytics) = await (providersTask, cacheTask, analyticsTask)
+            let ownerPID = isManagedAlive ? managedPID : JevStore.detectPort8096OwnerPID()
+            return (health, providers, cache, analytics, ownerPID)
+        }.value
+
+        let (health, providers, cacheStats, analytics, ownerPID) = result
+        self.jevHealth = health
+        if let providers {
+            self.jevProviders = providers
+        }
+        if let cacheStats {
+            self.decisionCacheStats = cacheStats
+        }
+        if let analytics {
+            self.decisionAnalytics = analytics
+        }
+
+        if let health, health.isOK {
+            if isManagedAlive, let pid = managedPID {
+                self.jevGatewayState = .runningManaged(pid: pid)
+            } else {
+                self.jevGatewayState = .externalOwner(pid: ownerPID ?? health.pid)
+            }
+        } else {
+            if isManagedAlive, let pid = managedPID {
+                self.jevGatewayState = .runningManaged(pid: pid)
+            } else if let ownerPID, ownerPID != managedPID {
+                self.jevGatewayState = .externalOwner(pid: ownerPID)
+            } else if case .externalOwner = self.jevGatewayState {
+                self.jevGatewayState = .stopped
+            }
+        }
+    }
+
+    // MARK: - Role-Slot, Decision, Cache & Remote API Actions
+
+    func assignLocalModel(
+        _ model: String,
+        to role: ModelRole,
+        runtime: RuntimeChoice = .auto,
+        residency: SlotResidency? = nil
+    ) {
+        let trimmed = model.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        let resolvedResidency = residency ?? draftConfig.roleSlots[role]?.residency ?? role.defaultResidency
+        draftConfig.roleSlots[role] = .localSuperfluid(
+            model: trimmed,
+            runtime: runtime,
+            residency: resolvedResidency
+        )
+        if role == .inference {
+            draftConfig.model = trimmed
+            draftConfig.runtime = runtime
+        }
+        if role == .decisions {
+            jevSettings.selectedBackend = "superfluid:\(trimmed)"
+            jevSettings.superfluidDecisionModel = trimmed
+            persistJevSettings()
+        }
+        hasAdoptedInitialServer = true
+        saveSettings()
+    }
+
+    func assignRemoteProfileToDecisions(_ profileID: String) {
+        let trimmed = profileID.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        draftConfig.roleSlots[.decisions] = .remoteAPI(profileID: trimmed)
+        jevSettings.selectedBackend = "remote:\(trimmed)"
+        persistJevSettings()
+        hasAdoptedInitialServer = true
+        saveSettings()
+    }
+
+    func assignLegacyBackendToDecisions(_ backendID: String) {
+        let trimmed = backendID.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        draftConfig.roleSlots[.decisions] = .legacyJev(backendID: trimmed)
+        jevSettings.selectedBackend = trimmed
+        persistJevSettings()
+        hasAdoptedInitialServer = true
+        saveSettings()
+    }
+
+    func clearRoleSlot(_ role: ModelRole) {
+        guard role != .inference else { return }
+        draftConfig.roleSlots[role] = .unassigned
+        if role == .decisions {
+            jevSettings.selectedBackend = ""
+            jevSettings.superfluidDecisionModel = ""
+            persistJevSettings()
+        }
+        hasAdoptedInitialServer = true
+        saveSettings()
+    }
+
+    func setSlotResidency(_ residency: SlotResidency, for role: ModelRole) {
+        guard case .localSuperfluid(let model, let runtime, _) = draftConfig.roleSlots[role] else {
+            return
+        }
+        draftConfig.roleSlots[role] = .localSuperfluid(model: model, runtime: runtime, residency: residency)
+        hasAdoptedInitialServer = true
+        saveSettings()
+    }
+
+    func setIdleTimeoutSeconds(_ seconds: Int) {
+        draftConfig.idleTimeoutSeconds = max(0, seconds)
+        hasAdoptedInitialServer = true
+        saveSettings()
+    }
+
+    func loadLocalSlot(_ role: ModelRole) {
+        guard case .localSuperfluid(let model, let runtime, _) = draftConfig.roleSlots[role],
+              !model.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            return
+        }
+        let client = httpClient
+        let baseURL = activeConfig.baseURL
+        let effectiveRuntime: RuntimeChoice? = (runtime == .auto) ? nil : runtime
+        Task { [weak self] in
+            guard let self else { return }
+            do {
+                try await client.loadModel(model, runtime: effectiveRuntime, baseURL: baseURL)
+                if let refreshed = try? await client.fetchLoadedModels(baseURL: baseURL) {
+                    self.loadedModels = refreshed
+                }
+                self.actionError = nil
+            } catch {
+                self.actionError = "Failed to load \(model): \(error.localizedDescription)"
+            }
+        }
+    }
+
+    func unloadLocalSlot(_ role: ModelRole) {
+        guard case .localSuperfluid(let model, _, _) = draftConfig.roleSlots[role],
+              !model.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            return
+        }
+        let client = httpClient
+        let baseURL = activeConfig.baseURL
+        Task { [weak self] in
+            guard let self else { return }
+            do {
+                try await client.unloadModel(model, baseURL: baseURL)
+                if let refreshed = try? await client.fetchLoadedModels(baseURL: baseURL) {
+                    self.loadedModels = refreshed
+                }
+                self.actionError = nil
+            } catch {
+                self.actionError = "Failed to unload \(model): \(error.localizedDescription)"
+            }
+        }
+    }
+
+    func setDecisionFallback(enabled: Bool, profileID: String?) {
+        jevSettings.fallbackToRemoteAPI = enabled
+        if let profileID {
+            jevSettings.fallbackRemoteProfileID = profileID.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        persistJevSettings()
+    }
+
+    func setDecisionCache(enabled: Bool, ttlDays: Int) {
+        let clampedTTL = max(1, ttlDays)
+        jevSettings.decisionCacheEnabled = enabled
+        jevSettings.decisionCacheTTLDays = clampedTTL
+        persistJevSettings()
+
+        let client = jevClient
+        Task { [weak self] in
+            guard let self else { return }
+            do {
+                try await client.updateCacheConfig(enabled: enabled, ttlDays: clampedTTL)
+                self.decisionError = nil
+                await self.pollJevGateway()
+            } catch {
+                // Local settings.json is already updated; surface error only if gateway is running.
+                if self.jevGatewayState.isRunning {
+                    self.decisionError = "Cache config update failed: \(error.localizedDescription)"
+                }
+            }
+        }
+    }
+
+    func clearDecisionCache() {
+        let client = jevClient
+        Task { [weak self] in
+            guard let self else { return }
+            do {
+                try await client.clearCache()
+                self.decisionError = nil
+                await self.pollJevGateway()
+            } catch {
+                self.decisionError = "Failed to clear decision cache: \(error.localizedDescription)"
+            }
+        }
+    }
+
+    func runDecisionProbe() {
+        guard !isRunningDecisionProbe else { return }
+        isRunningDecisionProbe = true
+        decisionError = nil
+        let client = jevClient
+        Task { [weak self] in
+            guard let self else { return }
+            let result = await client.runProbe(bypassCache: false)
+            self.lastDecisionProbe = result
+            self.isRunningDecisionProbe = false
+            if !result.success, let err = result.errorMessage {
+                self.decisionError = err
+            }
+            await self.pollJevGateway()
+        }
+    }
+
+    func upsertRemoteAPIProfile(_ profile: RemoteAPIProfile, rateCard: ModelRateCard? = nil) {
+        do {
+            try jevStore.upsertRemoteProfile(profile)
+            remoteAPIProfiles = jevStore.loadRemoteProfiles()
+            if let rateCard {
+                let rateKey = !profile.model.isEmpty ? profile.model : profile.id
+                try jevStore.upsertRate(forKey: rateKey, rate: rateCard)
+                modelRateCards = jevStore.loadRates()
+            }
+            decisionError = nil
+        } catch {
+            decisionError = "Failed to save remote API profile: \(error.localizedDescription)"
+        }
+    }
+
+    func deleteRemoteAPIProfile(id: String) {
+        do {
+            try jevStore.deleteRemoteProfile(id: id)
+            remoteAPIProfiles = jevStore.loadRemoteProfiles()
+            if case .remoteAPI(let activeID) = draftConfig.roleSlots[.decisions], activeID == id {
+                draftConfig.roleSlots[.decisions] = .unassigned
+                saveSettings()
+            }
+            decisionError = nil
+        } catch {
+            decisionError = "Failed to delete remote API profile: \(error.localizedDescription)"
+        }
+    }
+
+    func updateRateCard(_ card: ModelRateCard, for key: String) {
+        let trimmed = key.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        do {
+            try jevStore.upsertRate(forKey: trimmed, rate: card)
+            modelRateCards = jevStore.loadRates()
+            decisionError = nil
+        } catch {
+            decisionError = "Failed to save rate card: \(error.localizedDescription)"
+        }
+    }
+
+    func refreshJevData() {
+        jevSettings = jevStore.loadSettings()
+        remoteAPIProfiles = jevStore.loadRemoteProfiles()
+        modelRateCards = jevStore.loadRates()
+        Task { [weak self] in
+            await self?.pollJevGateway()
+        }
+    }
+
+    private func persistJevSettings() {
+        do {
+            try jevStore.saveSettings(jevSettings)
+            decisionError = nil
+        } catch {
+            decisionError = "Failed to save JEV settings: \(error.localizedDescription)"
+        }
     }
 
     // MARK: - Fleet Mode Actions & Helpers

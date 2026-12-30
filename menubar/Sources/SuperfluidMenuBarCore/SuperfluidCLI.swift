@@ -402,13 +402,46 @@ public enum CLIArgumentBuilder {
         return args
     }
 
+    public static func serveArguments(for rawConfig: ServerConfig) -> [String] {
+        buildServeArguments(for: rawConfig)
+    }
+
     public static func buildServeArguments(for rawConfig: ServerConfig) -> [String] {
         let config = rawConfig.normalized()
         var args: [String] = ["serve"]
 
+        var seenModels = Set<String>()
         if !config.model.isEmpty {
-            args.append(config.model)
+            seenModels.insert(config.model)
         }
+
+        // Collect additional pinned local models from non-inference role slots (deduplicated).
+        var extraPinnedSlots: [(model: String, runtime: RuntimeChoice)] = []
+        if config.role == .standalone {
+            for role in ModelRole.allCases where role != .inference {
+                guard case .localSuperfluid(let slotModel, let slotRuntime, let residency) = config.roleSlots[role],
+                      residency == .pinned else {
+                    continue
+                }
+                let trimmed = slotModel.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !trimmed.isEmpty, seenModels.insert(trimmed).inserted else { continue }
+                extraPinnedSlots.append((model: trimmed, runtime: slotRuntime))
+            }
+        }
+
+        if extraPinnedSlots.isEmpty {
+            if !config.model.isEmpty {
+                args.append(config.model)
+            }
+        } else {
+            if !config.model.isEmpty {
+                args.append(contentsOf: ["--model", config.model])
+            }
+            for slot in extraPinnedSlots {
+                args.append(contentsOf: ["--model", slot.model])
+            }
+        }
+
         if config.role == .standalone, !config.modelDir.isEmpty {
             args.append(contentsOf: ["--model-dir", config.modelDir])
         }
@@ -470,6 +503,15 @@ public enum CLIArgumentBuilder {
 
         if config.runtime != .auto {
             args.append(contentsOf: ["--runtime", config.runtime.rawValue])
+        }
+
+        for slot in extraPinnedSlots where slot.runtime != .auto {
+            args.append(contentsOf: ["--runtime", "\(slot.model)=\(slot.runtime.rawValue)"])
+        }
+
+        if config.idleTimeoutSeconds > 0
+            && (config.hasOnDemandLocalSlots || !config.modelDir.isEmpty || !extraPinnedSlots.isEmpty) {
+            args.append(contentsOf: ["--idle-timeout", String(config.idleTimeoutSeconds)])
         }
 
         // `--park-lossy` is `basert`-only; degrade gracefully to lossless `--park` on `llamacpp`/`mlx`.
