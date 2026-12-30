@@ -2,7 +2,7 @@ import Foundation
 
 // MARK: - Server Configuration & Presets
 
-public enum RuntimeChoice: String, CaseIterable, Codable, Sendable, Identifiable {
+public enum RuntimeChoice: String, CaseIterable, Codable, Sendable, Identifiable, Hashable {
     case auto
     case basert
     case llamacpp
@@ -20,7 +20,7 @@ public enum RuntimeChoice: String, CaseIterable, Codable, Sendable, Identifiable
     }
 }
 
-public enum SpeculateOption: String, CaseIterable, Codable, Sendable, Identifiable {
+public enum SpeculateOption: String, CaseIterable, Codable, Sendable, Identifiable, Hashable {
     case auto
     case off
     case mtpHead = "mtp-head"
@@ -38,7 +38,7 @@ public enum SpeculateOption: String, CaseIterable, Codable, Sendable, Identifiab
     }
 }
 
-public enum KVBitsOption: String, CaseIterable, Codable, Sendable, Identifiable {
+public enum KVBitsOption: String, CaseIterable, Codable, Sendable, Identifiable, Hashable {
     case auto = "0"
     case q4 = "4"
     case q8 = "8"
@@ -58,7 +58,7 @@ public enum KVBitsOption: String, CaseIterable, Codable, Sendable, Identifiable 
     }
 }
 
-public enum ServerPreset: String, CaseIterable, Sendable, Identifiable {
+public enum ServerPreset: String, CaseIterable, Sendable, Identifiable, Hashable {
     case codingAgent
     case balanced
     case clusterBatch
@@ -82,7 +82,64 @@ public enum ServerPreset: String, CaseIterable, Sendable, Identifiable {
     }
 }
 
+public enum MachineRole: String, CaseIterable, Codable, Sendable, Identifiable, Hashable {
+    case standalone
+    case fleetHead
+    case nodeJoin
+
+    public var id: String { rawValue }
+
+    public var title: String {
+        switch self {
+        case .standalone: "Standalone"
+        case .fleetHead: "Fleet Head"
+        case .nodeJoin: "Join Fleet"
+        }
+    }
+
+    public var shortTitle: String {
+        switch self {
+        case .standalone: "Solo"
+        case .fleetHead: "Head"
+        case .nodeJoin: "Join"
+        }
+    }
+
+    public var subtitle: String {
+        switch self {
+        case .standalone: "Local API + GPU engine"
+        case .fleetHead: "mDNS + Link F · 0 local weights"
+        case .nodeJoin: "Stream local GPU lanes to Head"
+        }
+    }
+}
+
+public enum FleetPlacementPolicy: String, CaseIterable, Codable, Sendable, Identifiable, Hashable {
+    case loadAware = "load-aware"
+    case leastLoaded = "least-loaded"
+    case roundRobin = "round-robin"
+
+    public var id: String { rawValue }
+
+    public var displayName: String {
+        switch self {
+        case .loadAware: "Load-Aware"
+        case .leastLoaded: "Least-Loaded"
+        case .roundRobin: "Round-Robin"
+        }
+    }
+
+    public var subtitle: String {
+        switch self {
+        case .loadAware: "ETA + Warm Prefix"
+        case .leastLoaded: "Fewest Active Lanes"
+        case .roundRobin: "Cyclic Distribution"
+        }
+    }
+}
+
 public struct ServerConfig: Codable, Equatable, Sendable {
+    public var role: MachineRole
     public var model: String
     public var modelDir: String
     public var host: String
@@ -100,7 +157,17 @@ public struct ServerConfig: Codable, Equatable, Sendable {
     public var apiKeyFile: String
     public var extraFlags: String
 
+    // Fleet Head & Node Join settings
+    public var fleetListenAddress: String
+    public var fleetDialPeers: String
+    public var fleetPolicy: FleetPlacementPolicy
+    public var fleetPoolHigh: Int
+    public var joinHeadAddress: String
+    public var nodeIdentity: String
+    public var followHeadModel: Bool
+
     public init(
+        role: MachineRole = .standalone,
         model: String = "basecompute/Qwen4-35B-A3B:default-q4",
         modelDir: String = "",
         host: String = "127.0.0.1",
@@ -115,8 +182,16 @@ public struct ServerConfig: Codable, Equatable, Sendable {
         osPressure: Bool = true,
         pressureHigh: Int = 85,
         apiKeyFile: String = "",
-        extraFlags: String = ""
+        extraFlags: String = "",
+        fleetListenAddress: String = "0.0.0.0:8454",
+        fleetDialPeers: String = "",
+        fleetPolicy: FleetPlacementPolicy = .loadAware,
+        fleetPoolHigh: Int = 90,
+        joinHeadAddress: String = "",
+        nodeIdentity: String = "",
+        followHeadModel: Bool = true
     ) {
+        self.role = role
         self.model = model
         self.modelDir = modelDir
         self.host = host
@@ -132,6 +207,66 @@ public struct ServerConfig: Codable, Equatable, Sendable {
         self.pressureHigh = pressureHigh
         self.apiKeyFile = apiKeyFile
         self.extraFlags = extraFlags
+        self.fleetListenAddress = fleetListenAddress
+        self.fleetDialPeers = fleetDialPeers
+        self.fleetPolicy = fleetPolicy
+        self.fleetPoolHigh = fleetPoolHigh
+        self.joinHeadAddress = joinHeadAddress
+        self.nodeIdentity = nodeIdentity
+        self.followHeadModel = followHeadModel
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case role
+        case model
+        case modelDir
+        case host
+        case port
+        case maxBatch
+        case maxContext
+        case speculate
+        case kvBits
+        case runtime
+        case park
+        case parkLossy
+        case osPressure
+        case pressureHigh
+        case apiKeyFile
+        case extraFlags
+        case fleetListenAddress
+        case fleetDialPeers
+        case fleetPolicy
+        case fleetPoolHigh
+        case joinHeadAddress
+        case nodeIdentity
+        case followHeadModel
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.role = try c.decodeIfPresent(MachineRole.self, forKey: .role) ?? .standalone
+        self.model = try c.decodeIfPresent(String.self, forKey: .model) ?? "basecompute/Qwen4-35B-A3B:default-q4"
+        self.modelDir = try c.decodeIfPresent(String.self, forKey: .modelDir) ?? ""
+        self.host = try c.decodeIfPresent(String.self, forKey: .host) ?? "127.0.0.1"
+        self.port = try c.decodeIfPresent(Int.self, forKey: .port) ?? 8453
+        self.maxBatch = try c.decodeIfPresent(Int.self, forKey: .maxBatch) ?? 1
+        self.maxContext = try c.decodeIfPresent(String.self, forKey: .maxContext) ?? "auto"
+        self.speculate = try c.decodeIfPresent(SpeculateOption.self, forKey: .speculate) ?? .off
+        self.kvBits = try c.decodeIfPresent(KVBitsOption.self, forKey: .kvBits) ?? .auto
+        self.runtime = try c.decodeIfPresent(RuntimeChoice.self, forKey: .runtime) ?? .auto
+        self.park = try c.decodeIfPresent(Bool.self, forKey: .park) ?? false
+        self.parkLossy = try c.decodeIfPresent(Bool.self, forKey: .parkLossy) ?? false
+        self.osPressure = try c.decodeIfPresent(Bool.self, forKey: .osPressure) ?? true
+        self.pressureHigh = try c.decodeIfPresent(Int.self, forKey: .pressureHigh) ?? 85
+        self.apiKeyFile = try c.decodeIfPresent(String.self, forKey: .apiKeyFile) ?? ""
+        self.extraFlags = try c.decodeIfPresent(String.self, forKey: .extraFlags) ?? ""
+        self.fleetListenAddress = try c.decodeIfPresent(String.self, forKey: .fleetListenAddress) ?? "0.0.0.0:8454"
+        self.fleetDialPeers = try c.decodeIfPresent(String.self, forKey: .fleetDialPeers) ?? ""
+        self.fleetPolicy = try c.decodeIfPresent(FleetPlacementPolicy.self, forKey: .fleetPolicy) ?? .loadAware
+        self.fleetPoolHigh = try c.decodeIfPresent(Int.self, forKey: .fleetPoolHigh) ?? 90
+        self.joinHeadAddress = try c.decodeIfPresent(String.self, forKey: .joinHeadAddress) ?? ""
+        self.nodeIdentity = try c.decodeIfPresent(String.self, forKey: .nodeIdentity) ?? ""
+        self.followHeadModel = try c.decodeIfPresent(Bool.self, forKey: .followHeadModel) ?? true
     }
 
     public var httpAddress: String {
@@ -179,6 +314,12 @@ public struct ServerConfig: Codable, Equatable, Sendable {
         copy.maxContext = (ctx.isEmpty || ctx == "auto") ? "auto" : ctx
         copy.apiKeyFile = copy.apiKeyFile.trimmingCharacters(in: .whitespacesAndNewlines)
         copy.extraFlags = copy.extraFlags.trimmingCharacters(in: .whitespacesAndNewlines)
+        copy.fleetListenAddress = copy.fleetListenAddress.trimmingCharacters(in: .whitespacesAndNewlines)
+        if copy.fleetListenAddress.isEmpty { copy.fleetListenAddress = "0.0.0.0:8454" }
+        copy.fleetDialPeers = copy.fleetDialPeers.trimmingCharacters(in: .whitespacesAndNewlines)
+        copy.fleetPoolHigh = min(max(copy.fleetPoolHigh, 50), 99)
+        copy.joinHeadAddress = copy.joinHeadAddress.trimmingCharacters(in: .whitespacesAndNewlines)
+        copy.nodeIdentity = copy.nodeIdentity.trimmingCharacters(in: .whitespacesAndNewlines)
         if copy.parkLossy { copy.park = true }
 
         if !copy.model.isEmpty && copy.runtime != .auto {
@@ -328,14 +469,210 @@ public struct HealthResponse: Decodable, Equatable, Sendable {
     public let status: String
     public let modelsLoaded: Int?
     public let modelsKnown: Int?
+    public let nodesUp: Int?
+    public let nodesKnown: Int?
 
     enum CodingKeys: String, CodingKey {
         case status
         case modelsLoaded = "models_loaded"
         case modelsKnown = "models_known"
+        case nodesUp = "nodes_up"
+        case nodesKnown = "nodes_known"
     }
 
     public var isOK: Bool { status.lowercased() == "ok" }
+    /// Fleet Head returns HTTP 503 `{"status": "no_nodes"}` while alive and waiting for its first node.
+    public var isWaitingForFleetNodes: Bool { status.lowercased() == "no_nodes" }
+    public var isAlive: Bool { isOK || isWaitingForFleetNodes }
+}
+
+public struct FleetNodesListResponse: Codable, Equatable, Sendable {
+    public let object: String?
+    public let schema: Int?
+    public let data: [FleetNodeInfo]
+
+    public init(object: String? = "list", schema: Int? = 1, data: [FleetNodeInfo] = []) {
+        self.object = object
+        self.schema = schema
+        self.data = data
+    }
+}
+
+public struct FleetNodeInfo: Codable, Equatable, Sendable, Identifiable, Hashable {
+    public let name: String
+    public let addr: String
+    public let connection: String
+    public let up: Bool
+    public let since: UInt64?
+    public let models: [String]
+    public let sessions: Int
+    public let lanes: Int
+    public let lanesActive: Int
+    public let queueDepth: Int
+    public let kvBlocksUsed: UInt64
+    public let kvBlocksTotal: UInt64
+    public let decodeTokens: UInt64
+    public let maxContextTokens: UInt64
+    public let maxLanes: Int
+    /// Populated by `ServiceController` from `decodeTokens` delta across poll intervals.
+    public var liveDecodeTokS: Double = 0
+
+    enum CodingKeys: String, CodingKey {
+        case name
+        case addr
+        case connection
+        case up
+        case since
+        case models
+        case sessions
+        case lanes
+        case lanesActive = "lanes_active"
+        case queueDepth = "queue_depth"
+        case kvBlocksUsed = "kv_blocks_used"
+        case kvBlocksTotal = "kv_blocks_total"
+        case decodeTokens = "decode_tokens"
+        case maxContextTokens = "max_context_tokens"
+        case maxLanes = "max_lanes"
+    }
+
+    public init(
+        name: String,
+        addr: String,
+        connection: String = "joined",
+        up: Bool = true,
+        since: UInt64? = nil,
+        models: [String] = [],
+        sessions: Int = 0,
+        lanes: Int = 8,
+        lanesActive: Int = 0,
+        queueDepth: Int = 0,
+        kvBlocksUsed: UInt64 = 0,
+        kvBlocksTotal: UInt64 = 0,
+        decodeTokens: UInt64 = 0,
+        maxContextTokens: UInt64 = 0,
+        maxLanes: Int = 8,
+        liveDecodeTokS: Double = 0
+    ) {
+        self.name = name
+        self.addr = addr
+        self.connection = connection
+        self.up = up
+        self.since = since
+        self.models = models
+        self.sessions = sessions
+        self.lanes = lanes
+        self.lanesActive = lanesActive
+        self.queueDepth = queueDepth
+        self.kvBlocksUsed = kvBlocksUsed
+        self.kvBlocksTotal = kvBlocksTotal
+        self.decodeTokens = decodeTokens
+        self.maxContextTokens = maxContextTokens
+        self.maxLanes = maxLanes
+        self.liveDecodeTokS = liveDecodeTokS
+    }
+
+    public var id: String { "\(name)@\(addr)" }
+
+    public var isDialed: Bool { connection.lowercased() == "dialed" }
+
+    public var effectiveMaxLanes: Int {
+        max(maxLanes, max(lanes, max(lanesActive, 1)))
+    }
+
+    public var kvOccupancyFraction: Double {
+        guard kvBlocksTotal > 0 else { return 0 }
+        return min(max(Double(kvBlocksUsed) / Double(kvBlocksTotal), 0), 1.0)
+    }
+
+    public var kvOccupancyPercent: Double {
+        kvOccupancyFraction * 100.0
+    }
+
+    public var shortName: String {
+        if name.hasSuffix(".local") {
+            return String(name.dropLast(6))
+        }
+        return name.isEmpty ? addr : name
+    }
+}
+
+public struct DiscoveredFleetHead: Equatable, Sendable, Identifiable, Hashable {
+    public let instanceName: String
+    public let hostName: String
+    public let linkFPort: Int
+    public let httpPort: Int?
+    public let networkID: String?
+    public let models: [String]
+
+    public var id: String { "\(instanceName)@\(hostName):\(linkFPort)" }
+
+    public init(
+        instanceName: String,
+        hostName: String,
+        linkFPort: Int,
+        httpPort: Int? = nil,
+        networkID: String? = nil,
+        models: [String] = []
+    ) {
+        self.instanceName = instanceName
+        self.hostName = hostName
+        self.linkFPort = linkFPort
+        self.httpPort = httpPort
+        self.networkID = networkID
+        self.models = models
+    }
+
+    public var cleanHost: String {
+        hostName.trimmingCharacters(in: CharacterSet(charactersIn: "."))
+    }
+
+    public var linkFEndpoint: String {
+        "\(cleanHost):\(linkFPort)"
+    }
+
+    public var httpBaseURL: URL? {
+        guard let httpPort, httpPort > 0 else { return nil }
+        return URL(string: "http://\(cleanHost):\(httpPort)")
+    }
+}
+
+public struct FleetNodeMetricSnapshot: Equatable, Sendable, Identifiable, Hashable {
+    public var name: String
+    public var addr: String
+    public var models: [String]
+    public var up: Bool
+    public var lanes: Int
+    public var lanesActive: Int
+    public var queueDepth: Int
+    public var kvBlocksUsed: UInt64
+    public var kvBlocksTotal: UInt64
+    public var decodeTokensTotal: UInt64
+
+    public var id: String { "\(name)@\(addr)" }
+
+    public init(
+        name: String,
+        addr: String,
+        models: [String] = [],
+        up: Bool = false,
+        lanes: Int = 0,
+        lanesActive: Int = 0,
+        queueDepth: Int = 0,
+        kvBlocksUsed: UInt64 = 0,
+        kvBlocksTotal: UInt64 = 0,
+        decodeTokensTotal: UInt64 = 0
+    ) {
+        self.name = name
+        self.addr = addr
+        self.models = models
+        self.up = up
+        self.lanes = lanes
+        self.lanesActive = lanesActive
+        self.queueDepth = queueDepth
+        self.kvBlocksUsed = kvBlocksUsed
+        self.kvBlocksTotal = kvBlocksTotal
+        self.decodeTokensTotal = decodeTokensTotal
+    }
 }
 
 public struct PropsResponse: Decodable, Equatable, Sendable {
@@ -459,6 +796,10 @@ public struct PrometheusMetrics: Equatable, Sendable {
     public var specProposedTotal: Double = 0
     public var specAcceptedTotal: Double = 0
     public var workerRespawnsTotal: Double = 0
+    public var isFleetHead: Bool = false
+    public var fleetHeadHost: String? = nil
+    public var fleetHeadModels: [String] = []
+    public var fleetNodeMetrics: [FleetNodeMetricSnapshot] = []
 
     public init(
         prefillTokensTotal: Double = 0,

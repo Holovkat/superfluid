@@ -14,8 +14,48 @@ public struct SuperfluidHTTPClient: Sendable {
     }
 
     public func fetchHealth(baseURL: URL) async throws -> HealthResponse {
-        let data = try await fetchData(url: baseURL.appendingPathComponent("health"))
+        var request = URLRequest(url: baseURL.appendingPathComponent("health"))
+        request.cachePolicy = .reloadIgnoringLocalAndRemoteCacheData
+        let (data, response) = try await session.data(for: request)
+        guard let http = response as? HTTPURLResponse,
+              ((200..<300).contains(http.statusCode) || http.statusCode == 503) else {
+            throw URLError(.badServerResponse)
+        }
         return try JSONDecoder().decode(HealthResponse.self, from: data)
+    }
+
+    public func fetchFleetNodes(baseURL: URL, apiKey: String? = nil) async throws -> [FleetNodeInfo] {
+        var request = URLRequest(url: baseURL.resolvePath("v1/fleet/nodes"))
+        request.cachePolicy = .reloadIgnoringLocalAndRemoteCacheData
+        if let apiKey, !apiKey.isEmpty {
+            request.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
+        }
+        let (data, response) = try await session.data(for: request)
+        guard let http = response as? HTTPURLResponse else {
+            throw URLError(.badServerResponse)
+        }
+        // Standalone non-fleet servers answer 404 `not_a_fleet_head`.
+        if http.statusCode == 404 {
+            return []
+        }
+        guard (200..<300).contains(http.statusCode) else {
+            throw URLError(.badServerResponse)
+        }
+        return try JSONDecoder().decode(FleetNodesListResponse.self, from: data).data
+    }
+
+    public func removeFleetNode(name: String, baseURL: URL, apiKey: String? = nil) async throws {
+        let encoded = name.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? name
+        var request = URLRequest(url: baseURL.resolvePath("v1/fleet/nodes/\(encoded)"))
+        request.httpMethod = "DELETE"
+        request.cachePolicy = .reloadIgnoringLocalAndRemoteCacheData
+        if let apiKey, !apiKey.isEmpty {
+            request.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
+        }
+        let (_, response) = try await session.data(for: request)
+        guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
+            throw URLError(.badServerResponse)
+        }
     }
 
     public func fetchProps(baseURL: URL) async throws -> PropsResponse {
@@ -224,5 +264,105 @@ public enum LoginItemManager {
         if task.terminationStatus != 0 {
             throw NSError(domain: "launchctl", code: Int(task.terminationStatus))
         }
+    }
+}
+
+private extension URL {
+    func resolvePath(_ relativePath: String) -> URL {
+        var result = self
+        for segment in relativePath.split(separator: "/") {
+            result.appendPathComponent(String(segment))
+        }
+        return result
+    }
+}
+
+// MARK: - Bonjour mDNS LAN Fleet Head Discovery (`_superfluid-fleet._tcp`)
+
+@MainActor
+public final class BonjourFleetBrowser: NSObject, @preconcurrency NetServiceBrowserDelegate, @preconcurrency NetServiceDelegate {
+    private let browser = NetServiceBrowser()
+    private var resolvingServices: [NetService] = []
+    private var discoveredByKey: [String: DiscoveredFleetHead] = [:]
+    public var onUpdate: (([DiscoveredFleetHead]) -> Void)?
+
+    public override init() {
+        super.init()
+        browser.delegate = self
+    }
+
+    public func start() {
+        browser.stop()
+        resolvingServices.removeAll()
+        discoveredByKey.removeAll()
+        browser.searchForServices(ofType: "_superfluid-fleet._tcp.", inDomain: "local.")
+    }
+
+    public func stop() {
+        browser.stop()
+        for svc in resolvingServices {
+            svc.stop()
+        }
+        resolvingServices.removeAll()
+    }
+
+    public func netServiceBrowser(_ browser: NetServiceBrowser, didFind service: NetService, moreComing: Bool) {
+        service.delegate = self
+        resolvingServices.append(service)
+        service.resolve(withTimeout: 5.0)
+    }
+
+    public func netServiceBrowser(_ browser: NetServiceBrowser, didRemove service: NetService, moreComing: Bool) {
+        discoveredByKey.removeValue(forKey: service.name)
+        resolvingServices.removeAll { $0.name == service.name }
+        if !moreComing {
+            publish()
+        }
+    }
+
+    public func netServiceDidResolveAddress(_ sender: NetService) {
+        guard let host = sender.hostName, sender.port > 0 else { return }
+        let txtDict: [String: Data]
+        if let rawTXT = sender.txtRecordData() {
+            txtDict = NetService.dictionary(fromTXTRecord: rawTXT)
+        } else {
+            txtDict = [:]
+        }
+        func txt(_ key: String) -> String {
+            guard let data = txtDict[key] else { return "" }
+            return String(data: data, encoding: .utf8) ?? ""
+        }
+
+        var models: [String] = []
+        var idx = 0
+        while true {
+            let key = (idx == 0) ? "models" : "models.\(idx)"
+            let part = txt(key)
+            if part.isEmpty { break }
+            models.append(contentsOf: part.split(separator: ",").map(String.init).filter { !$0.isEmpty })
+            idx += 1
+        }
+        if models.isEmpty {
+            let single = txt("model")
+            if !single.isEmpty { models.append(single) }
+        }
+
+        let httpPort = Int(txt("http"))
+        let netID = txt("net").isEmpty ? nil : txt("net")
+
+        discoveredByKey[sender.name] = DiscoveredFleetHead(
+            instanceName: sender.name,
+            hostName: host,
+            linkFPort: sender.port,
+            httpPort: httpPort,
+            networkID: netID,
+            models: models
+        )
+        publish()
+    }
+
+    private func publish() {
+        let sorted = discoveredByKey.values.sorted { $0.instanceName.localizedStandardCompare($1.instanceName) == .orderedAscending }
+        onUpdate?(sorted)
     }
 }

@@ -5,18 +5,27 @@ import Foundation
 public enum PrometheusParser {
     public static func parse(_ text: String) -> PrometheusMetrics {
         var metrics = PrometheusMetrics()
+        var nodeMap: [String: FleetNodeMetricSnapshot] = [:]
+        var nodeOrder: [String] = []
+
         for rawLine in text.split(whereSeparator: \.isNewline) {
             let line = rawLine.trimmingCharacters(in: .whitespaces)
             if line.isEmpty || line.hasPrefix("#") { continue }
-            let parts = line.split(whereSeparator: { $0 == " " || $0 == "\t" })
-            guard parts.count >= 2, let value = Double(parts[1]) else { continue }
-            let rawName = String(parts[0])
+            guard let lastSpace = line.lastIndex(where: { $0 == " " || $0 == "\t" }) else { continue }
+            let rawName = String(line[..<lastSpace]).trimmingCharacters(in: .whitespaces)
+            let rawVal = String(line[line.index(after: lastSpace)...]).trimmingCharacters(in: .whitespaces)
+            guard let value = Double(rawVal) else { continue }
+
             let metricName: String
+            let labelBlock: String?
             if let brace = rawName.firstIndex(of: "{") {
                 metricName = String(rawName[..<brace])
+                labelBlock = String(rawName[brace...])
             } else {
                 metricName = rawName
+                labelBlock = nil
             }
+
             switch metricName {
             case "superfluid_prefill_tokens_total":
                 metrics.prefillTokensTotal += value
@@ -40,11 +49,64 @@ public enum PrometheusParser {
                 metrics.specAcceptedTotal += value
             case "superfluid_worker_respawns_total":
                 metrics.workerRespawnsTotal += value
+            case "superfluid_fleet_head_info":
+                metrics.isFleetHead = true
+                if let labelBlock {
+                    let host = extractLabel(from: labelBlock, key: "host")
+                    if !host.isEmpty { metrics.fleetHeadHost = host }
+                    let modelsRaw = extractLabel(from: labelBlock, key: "models")
+                    let primary = extractLabel(from: labelBlock, key: "model")
+                    if !modelsRaw.isEmpty {
+                        metrics.fleetHeadModels = modelsRaw.split(separator: ",").map { String($0) }.filter { !$0.isEmpty }
+                    } else if !primary.isEmpty {
+                        metrics.fleetHeadModels = [primary]
+                    }
+                }
             default:
-                break
+                if metricName.hasPrefix("superfluid_fleet_node_"), let labelBlock {
+                    let nodeName = extractLabel(from: labelBlock, key: "node")
+                    let addr = extractLabel(from: labelBlock, key: "addr")
+                    let modelsRaw = extractLabel(from: labelBlock, key: "model")
+                    let models = modelsRaw.split(separator: ",").map { String($0) }.filter { !$0.isEmpty }
+                    let key = "\(nodeName)@\(addr)"
+                    if nodeMap[key] == nil {
+                        nodeOrder.append(key)
+                        nodeMap[key] = FleetNodeMetricSnapshot(name: nodeName, addr: addr, models: models)
+                    } else if !models.isEmpty && (nodeMap[key]?.models.isEmpty ?? true) {
+                        nodeMap[key]?.models = models
+                    }
+                    switch metricName {
+                    case "superfluid_fleet_node_up":
+                        nodeMap[key]?.up = (Int(value) == 1)
+                    case "superfluid_fleet_node_lanes":
+                        nodeMap[key]?.lanes = Int(value)
+                    case "superfluid_fleet_node_lanes_active":
+                        nodeMap[key]?.lanesActive = Int(value)
+                    case "superfluid_fleet_node_queue_depth":
+                        nodeMap[key]?.queueDepth = Int(value)
+                    case "superfluid_fleet_node_pool_blocks_used":
+                        nodeMap[key]?.kvBlocksUsed = UInt64(max(0, value))
+                    case "superfluid_fleet_node_pool_blocks_total":
+                        nodeMap[key]?.kvBlocksTotal = UInt64(max(0, value))
+                    case "superfluid_fleet_node_decode_tokens_total":
+                        nodeMap[key]?.decodeTokensTotal = UInt64(max(0, value))
+                    default:
+                        break
+                    }
+                }
             }
         }
+
+        metrics.fleetNodeMetrics = nodeOrder.compactMap { nodeMap[$0] }
         return metrics
+    }
+
+    private static func extractLabel(from labels: String, key: String) -> String {
+        let needle = "\(key)=\""
+        guard let range = labels.range(of: needle) else { return "" }
+        let rest = labels[range.upperBound...]
+        guard let endQuote = rest.firstIndex(of: "\"") else { return "" }
+        return String(rest[..<endQuote])
     }
 }
 
@@ -365,10 +427,19 @@ public enum ProcessAdoptionParser {
 
         for row in rows {
             let tokens = tokenizeShellCommand(row.command)
-            guard let serveIndex = findServeSubcommandIndex(tokens: tokens) else { continue }
-            let args = Array(tokens.dropFirst(serveIndex + 1))
-            let config = parseServeArguments(args)
-            candidates.append((row, config))
+            if let serveIndex = findServeSubcommandIndex(tokens: tokens) {
+                let args = Array(tokens.dropFirst(serveIndex + 1))
+                let config = parseServeArguments(args)
+                candidates.append((row, config))
+            } else if let joinIndex = findNodeJoinSubcommandIndex(tokens: tokens) {
+                let args = Array(tokens.dropFirst(joinIndex + 1))
+                let config = parseNodeJoinArguments(args)
+                candidates.append((row, config))
+            } else if isNodedProcess(tokens: tokens) {
+                let args = Array(tokens.dropFirst())
+                let config = parseNodeJoinArguments(args)
+                candidates.append((row, config))
+            }
         }
 
         guard !candidates.isEmpty else { return nil }
@@ -497,6 +568,20 @@ public enum ProcessAdoptionParser {
                 if let val = consumeValue(), let pct = Int(val) { config.pressureHigh = pct }
             case "--api-key-file":
                 if let val = consumeValue() { config.apiKeyFile = val }
+            case "--fleet-listen":
+                config.role = .fleetHead
+                if let val = consumeValue() { config.fleetListenAddress = val }
+            case "--fleet":
+                config.role = .fleetHead
+                if let val = consumeValue() { config.fleetDialPeers = val }
+            case "--fleet-policy":
+                if let val = consumeValue(), let pol = FleetPlacementPolicy(rawValue: val) {
+                    config.fleetPolicy = pol
+                }
+            case "--fleet-pool-high":
+                if let val = consumeValue(), let pct = Int(val) {
+                    config.fleetPoolHigh = pct
+                }
             default:
                 if !token.hasPrefix("-"), config.model.isEmpty {
                     config.model = token
@@ -507,6 +592,100 @@ public enum ProcessAdoptionParser {
             i += 1
         }
 
+        if !extraTokens.isEmpty {
+            config.extraFlags = extraTokens.joined(separator: " ")
+        }
+        return config.normalized()
+    }
+
+    public static func parseNodeJoinArguments(_ args: [String]) -> ServerConfig {
+        var config = ServerConfig(
+            role: .nodeJoin,
+            model: "",
+            modelDir: "",
+            host: "127.0.0.1",
+            port: 8453,
+            maxBatch: 8,
+            maxContext: "auto",
+            speculate: .auto,
+            kvBits: .auto,
+            runtime: .auto,
+            park: false,
+            parkLossy: false,
+            osPressure: true,
+            pressureHigh: 85,
+            apiKeyFile: "",
+            extraFlags: "",
+            joinHeadAddress: "",
+            nodeIdentity: "",
+            followHeadModel: true
+        )
+
+        var extraTokens: [String] = []
+        var i = 0
+        while i < args.count {
+            let token = args[i]
+            func consumeValue() -> String? {
+                if let eq = token.firstIndex(of: "=") {
+                    return String(token[token.index(after: eq)...])
+                }
+                guard i + 1 < args.count else { return nil }
+                i += 1
+                return args[i]
+            }
+            let flagName: String
+            if let eq = token.firstIndex(of: "=") {
+                flagName = String(token[..<eq])
+            } else {
+                flagName = token
+            }
+
+            switch flagName {
+            case "--model":
+                if let val = consumeValue() {
+                    if config.model.isEmpty { config.model = val }
+                    config.followHeadModel = false
+                }
+            case "--identity":
+                if let val = consumeValue() { config.nodeIdentity = val }
+            case "--max-batch":
+                if let val = consumeValue(), let batch = Int(val) { config.maxBatch = batch }
+            case "--max-context":
+                if let val = consumeValue() { config.maxContext = val }
+            case "--kv-bits":
+                if let val = consumeValue(), let opt = KVBitsOption(rawValue: val) {
+                    config.kvBits = opt
+                }
+            case "--speculate":
+                if let val = consumeValue(), let opt = SpeculateOption(rawValue: val) {
+                    config.speculate = opt
+                } else if let val = consumeValue() {
+                    extraTokens.append("--speculate")
+                    extraTokens.append(val)
+                }
+            case "--runtime", "--engine":
+                if let val = consumeValue() {
+                    let base = val.split(separator: "@").first.map(String.init) ?? val
+                    if let opt = RuntimeChoice(rawValue: base) {
+                        config.runtime = opt
+                    }
+                }
+            case "--park":
+                config.park = true
+            case "--park-lossy":
+                config.park = true
+                config.parkLossy = true
+            case "--token", "--auth-file", "--listen", "--model-name":
+                _ = consumeValue()
+            default:
+                if !token.hasPrefix("-"), config.joinHeadAddress.isEmpty {
+                    config.joinHeadAddress = token
+                } else {
+                    extraTokens.append(token)
+                }
+            }
+            i += 1
+        }
         if !extraTokens.isEmpty {
             config.extraFlags = extraTokens.joined(separator: " ")
         }
@@ -557,6 +736,21 @@ public enum ProcessAdoptionParser {
         let exeName = URL(fileURLWithPath: tokens[0]).lastPathComponent
         guard exeName == "superfluid" else { return nil }
         return tokens.dropFirst().firstIndex(of: "serve")
+    }
+
+    private static func findNodeJoinSubcommandIndex(tokens: [String]) -> Int? {
+        guard tokens.count >= 3 else { return nil }
+        let exeName = URL(fileURLWithPath: tokens[0]).lastPathComponent
+        guard exeName == "superfluid" else { return nil }
+        for idx in 1..<(tokens.count - 1) where tokens[idx] == "node" && tokens[idx + 1] == "join" {
+            return idx + 1
+        }
+        return nil
+    }
+
+    private static func isNodedProcess(tokens: [String]) -> Bool {
+        guard !tokens.isEmpty else { return false }
+        return URL(fileURLWithPath: tokens[0]).lastPathComponent == "superfluid-noded"
     }
 
     private static func parseHostPort(_ raw: String, fallbackHost: String, fallbackPort: Int) -> (String, Int) {

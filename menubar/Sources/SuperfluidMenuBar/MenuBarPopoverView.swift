@@ -4,6 +4,7 @@ import SwiftUI
 
 private enum PopoverMode: String, CaseIterable, Identifiable, Hashable {
     case monitor = "Monitor"
+    case role = "Role"
     case params = "Params"
     var id: String { rawValue }
 }
@@ -38,6 +39,10 @@ struct MenuBarPopoverView: View {
     @Environment(\.colorScheme) private var systemColorScheme
     @State private var mode: PopoverMode = .monitor
     @State private var selectedTile: MetricTileKey = .kv
+    @State private var portText: String = ""
+    @Namespace private var metricStripNamespace
+    @Namespace private var miniNodeNamespace
+    @Namespace private var roleSledNamespace
 
     private var palette: TactilePalette {
         TactilePalette.resolve(mode: controller.appearanceMode, systemScheme: systemColorScheme)
@@ -48,10 +53,16 @@ struct MenuBarPopoverView: View {
             topControlRow
             heroMetricHeader
 
-            if mode == .monitor {
+            switch mode {
+            case .monitor:
                 recessedMetricStripTray
+                if controller.effectiveRole != .standalone || controller.isFleetHeadActive {
+                    compactFleetOpticalCard
+                }
                 telemetryWellsSection
-            } else {
+            case .role:
+                roleControlSection
+            case .params:
                 inlineParametersSection
             }
 
@@ -109,8 +120,8 @@ struct MenuBarPopoverView: View {
                 options: PopoverMode.allCases,
                 selection: $mode,
                 palette: palette,
-                horizontalPadding: 15,
-                verticalPadding: 6
+                horizontalPadding: 11,
+                verticalPadding: 5.5
             ) { $0.rawValue }
 
             Spacer()
@@ -142,26 +153,43 @@ struct MenuBarPopoverView: View {
     // MARK: - Oversized Tabular Hero + Model Switcher (Screenshot 1)
 
     private var heroMetricHeader: some View {
-        HStack(alignment: .bottom, spacing: 12) {
-            VStack(alignment: .leading, spacing: 2) {
-                HStack(alignment: .firstTextBaseline, spacing: 4) {
-                    Text(heroReadoutValue)
-                        .font(.system(size: 46, weight: .light, design: .rounded).monospacedDigit())
-                        .tracking(-1.8)
-                        .foregroundStyle(palette.ink)
-                        .lineLimit(1)
-                    if !heroReadoutUnit.isEmpty {
-                        Text(heroReadoutUnit)
-                            .font(.system(size: 11.5, weight: .medium, design: .monospaced))
-                            .foregroundStyle(palette.inkSecondary)
-                    }
+        HStack(alignment: .bottom, spacing: 10) {
+            HStack(alignment: .center, spacing: 10) {
+                Button {
+                    controller.openStudio(tab: .fleet)
+                } label: {
+                    FleetMachineTotemView(
+                        kind: heroTotemKind,
+                        palette: palette,
+                        size: 38
+                    )
                 }
-                Text(heroReadoutCaption)
-                    .font(.system(size: 10, weight: .semibold, design: .monospaced))
-                    .foregroundStyle(palette.inkMuted)
+                .buttonStyle(.plain)
+                .help("Open Fleet in Superfluid Studio")
+
+                VStack(alignment: .leading, spacing: 2) {
+                    HStack(alignment: .firstTextBaseline, spacing: 4) {
+                        Text(heroReadoutValue)
+                            .font(.system(size: 44, weight: .light, design: .rounded).monospacedDigit())
+                            .tracking(-1.8)
+                            .foregroundStyle(palette.ink)
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.75)
+                        if !heroReadoutUnit.isEmpty {
+                            Text(heroReadoutUnit)
+                                .font(.system(size: 11.5, weight: .medium, design: .monospaced))
+                                .foregroundStyle(palette.inkSecondary)
+                                .lineLimit(1)
+                        }
+                    }
+                    Text(heroReadoutCaption)
+                        .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                        .foregroundStyle(palette.inkMuted)
+                        .lineLimit(1)
+                }
             }
 
-            Spacer(minLength: 8)
+            Spacer(minLength: 6)
 
             VStack(alignment: .trailing, spacing: 5) {
                 HStack(spacing: 6) {
@@ -210,10 +238,11 @@ struct MenuBarPopoverView: View {
 
     private var recessedMetricStripTray: some View {
         let slot = controller.primarySlot
+        let kvPct = controller.effectiveKVOccupancyPercent
         let tiles: [(key: MetricTileKey, value: String, hasDot: Bool, highlightCoral: Bool)] = [
             (.ram, String(format: "%.0f%%", controller.systemMemory.usedPercent), controller.systemMemory.usedPercent >= 80, false),
             (.rss, String(format: "%.0fG", controller.workerRSSGB), controller.workerRSSGB > 0, false),
-            (.kv, String(format: "%.0f%%", slot?.kvOccupancyPercent ?? 0), (slot?.kvOccupancyPercent ?? 0) > 0, (slot?.kvOccupancyPercent ?? 0) >= Double(controller.activeConfig.pressureHigh) * 0.85),
+            (.kv, String(format: "%.0f%%", kvPct), kvPct > 0, kvPct >= Double(controller.activeConfig.pressureHigh) * 0.85),
             (.warm, String(format: "%.0f%%", controller.metrics.warmPrefixHitPercent), controller.metrics.warmPrefixTokensTotal > 0, false),
             (.ttft, compactTTFT(slot?.ttftLastMs ?? 0), (slot?.ttftLastMs ?? 0) > 0, false),
             (.press, "\(Int(controller.metrics.osPressureEventsTotal))", controller.metrics.osPressureEventsTotal > 0, controller.systemMemory.pressureLevel != .normal)
@@ -223,7 +252,7 @@ struct MenuBarPopoverView: View {
             ForEach(tiles, id: \.key) { tile in
                 let isSelected = selectedTile == tile.key
                 Button {
-                    withAnimation(.spring(response: 0.22, dampingFraction: 0.86)) {
+                    withAnimation(.spring(response: 0.32, dampingFraction: 0.84)) {
                         selectedTile = tile.key
                     }
                 } label: {
@@ -252,6 +281,7 @@ struct MenuBarPopoverView: View {
                                 )
                                 .shadow(color: palette.outerHighlight, radius: 4, x: -2, y: -2)
                                 .shadow(color: palette.outerShadow, radius: 5, x: 2.5, y: 3)
+                                .matchedGeometryEffect(id: "popoverMetricTile", in: metricStripNamespace)
                         }
                     }
                     .contentShape(Rectangle())
@@ -263,12 +293,119 @@ struct MenuBarPopoverView: View {
         .tactileWell(palette, cornerRadius: 18)
     }
 
+    // MARK: - Calm Compact Fleet Optical Card (`Monitor` Mode)
+
+    private var compactFleetOpticalCard: some View {
+        let upCount = controller.fleetNodes.filter(\.up).count
+        let totalCount = controller.fleetNodes.count
+        let clampedFocus = min(controller.selectedFleetNodeIndex, max(totalCount - 1, 0))
+        let headerLabel: String = {
+            if totalCount > 0 {
+                return "LINK F · \(upCount)/\(totalCount) NODES UP"
+            }
+            if controller.effectiveRole == .nodeJoin {
+                return "JOINING FLEET HEAD"
+            }
+            return "AWAITING LAN NODES"
+        }()
+
+        return VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 8) {
+                HStack(spacing: 5) {
+                    Circle()
+                        .fill(totalCount > 0 && upCount > 0 ? palette.opticalIce : palette.amber)
+                        .frame(width: 5.5, height: 5.5)
+                    Text(headerLabel)
+                        .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
+                        .foregroundStyle(palette.inkSecondary)
+                        .lineLimit(1)
+                }
+
+                Spacer()
+
+                Button {
+                    controller.openStudio(tab: .fleet)
+                } label: {
+                    Text("Fleet →")
+                        .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
+                        .foregroundStyle(palette.coral)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3)
+                        .tactileRaised(palette, cornerRadius: 9)
+                }
+                .buttonStyle(.plain)
+            }
+
+            CompactOpticalRibbonView(
+                nodeCount: max(totalCount, 1),
+                focusedIndex: clampedFocus,
+                isActive: controller.state.isRunning,
+                palette: palette
+            )
+
+            if !controller.fleetNodes.isEmpty {
+                let visibleNodes = Array(controller.fleetNodes.prefix(4).enumerated())
+                HStack(spacing: 4) {
+                    ForEach(visibleNodes, id: \.element.id) { idx, node in
+                        let isSelected = clampedFocus == idx
+                        Button {
+                            withAnimation(.spring(response: 0.32, dampingFraction: 0.84)) {
+                                controller.selectFleetNode(index: idx)
+                            }
+                        } label: {
+                            VStack(alignment: .leading, spacing: 2) {
+                                HStack(spacing: 4) {
+                                    Circle()
+                                        .fill(node.up ? palette.opticalIce : palette.amber)
+                                        .frame(width: 4.5, height: 4.5)
+                                    Text(node.shortName)
+                                        .font(.system(size: 10, weight: isSelected ? .semibold : .medium))
+                                        .foregroundStyle(isSelected ? palette.ink : palette.inkSecondary)
+                                        .lineLimit(1)
+                                        .truncationMode(.middle)
+                                }
+                                Text(String(format: "%.0f t/s · %.0f%%", node.liveDecodeTokS, node.kvOccupancyPercent))
+                                    .font(.system(size: 8.5, design: .monospaced).monospacedDigit())
+                                    .foregroundStyle(isSelected ? palette.coral : palette.inkMuted)
+                                    .lineLimit(1)
+                            }
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 5)
+                            .background {
+                                if isSelected {
+                                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                        .fill(palette.raisedGradient)
+                                        .overlay(
+                                            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                                .stroke(palette.bevelGradient, lineWidth: 0.8)
+                                        )
+                                        .shadow(color: palette.outerHighlight, radius: 3, x: -1.5, y: -1.5)
+                                        .shadow(color: palette.outerShadow, radius: 4, x: 2, y: 2.5)
+                                        .matchedGeometryEffect(id: "miniNodePuck", in: miniNodeNamespace)
+                                }
+                            }
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+                .padding(4)
+                .tactileWell(palette, cornerRadius: 13)
+            }
+        }
+        .padding(11)
+        .tactileWellDeep(palette, cornerRadius: 16)
+    }
+
     // MARK: - Telemetry Wells (Sparkline + KV Cliff + 12h Token Pulse)
 
     private var telemetryWellsSection: some View {
         let slot = controller.primarySlot
-        let kvFrac = slot?.kvOccupancyFraction ?? 0
+        let kvFrac = controller.effectiveKVOccupancyFraction
         let cliffFrac = Double(min(max(controller.activeConfig.pressureHigh, 10), 99)) / 100.0
+        let kvUsed = controller.isFleetHeadActive ? Int(controller.fleetAggregateKVUsed) : (slot?.kvPoolUsed ?? 0)
+        let kvTotal = controller.isFleetHeadActive ? Int(controller.fleetAggregateKVTotal) : (slot?.kvPoolTotal ?? 0)
 
         return VStack(spacing: 10) {
             // Sparkline + KV Eviction Cliff Tray
@@ -292,8 +429,8 @@ struct MenuBarPopoverView: View {
                             .font(.system(size: 9, weight: .semibold, design: .monospaced))
                             .foregroundStyle(palette.inkMuted)
                         Spacer()
-                        if let used = slot?.kvPoolUsed, let total = slot?.kvPoolTotal, total > 0 {
-                            Text("\(Formatters.integerWithCommas(used)) / \(Formatters.integerWithCommas(total))")
+                        if kvTotal > 0 {
+                            Text("\(Formatters.integerWithCommas(kvUsed)) / \(Formatters.integerWithCommas(kvTotal))")
                                 .font(.system(size: 9.5, design: .monospaced))
                                 .foregroundStyle(palette.inkSecondary)
                         } else {
@@ -320,6 +457,168 @@ struct MenuBarPopoverView: View {
             .padding(.horizontal, 11)
             .padding(.vertical, 9)
             .tactileWell(palette, cornerRadius: 16)
+        }
+    }
+
+    // MARK: - Sliding Role Mode (`Role` Tab)
+
+    private var roleControlSection: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            VStack(spacing: 6) {
+                ForEach(MachineRole.allCases) { role in
+                    let isSelected = controller.draftConfig.role == role
+                    TactileSledRow(
+                        isSelected: isSelected,
+                        namespace: roleSledNamespace,
+                        sledID: "popoverRoleSled",
+                        palette: palette
+                    ) {
+                        controller.setMachineRole(role)
+                    } content: {
+                        HStack(spacing: 10) {
+                            ZStack {
+                                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                    .fill(isSelected ? AnyShapeStyle(palette.obsidianGradient) : AnyShapeStyle(palette.wellDeep))
+                                    .frame(width: 26, height: 26)
+                                Image(systemName: roleIconName(role))
+                                    .font(.system(size: 11, weight: .semibold))
+                                    .foregroundStyle(isSelected ? palette.obsidianFg : palette.inkSecondary)
+                            }
+
+                            VStack(alignment: .leading, spacing: 1.5) {
+                                Text(role.title)
+                                    .font(.system(size: 12, weight: .semibold))
+                                    .foregroundStyle(palette.ink)
+                                Text(role.subtitle)
+                                    .font(.system(size: 10))
+                                    .foregroundStyle(palette.inkSecondary)
+                                    .lineLimit(1)
+                            }
+
+                            Spacer(minLength: 6)
+
+                            FleetMachineTotemView(
+                                kind: roleRowTotemKind(for: role),
+                                palette: palette,
+                                size: 28,
+                                isHighlighted: isSelected
+                            )
+                        }
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 8)
+                    }
+                }
+            }
+            .padding(8)
+            .tactileWell(palette, cornerRadius: 16)
+
+            if controller.draftConfig.role == .fleetHead {
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack(spacing: 8) {
+                        HStack(spacing: 6) {
+                            Circle()
+                                .fill(controller.fleetToken.isEmpty ? palette.amber : palette.opticalIce)
+                                .frame(width: 5.5, height: 5.5)
+                            Text("net:\(controller.fleetNetworkID.isEmpty ? "auto" : String(controller.fleetNetworkID.prefix(12)))")
+                                .font(.system(size: 11, weight: .medium, design: .monospaced))
+                                .foregroundStyle(palette.ink)
+                                .lineLimit(1)
+                        }
+                        .padding(.horizontal, 11)
+                        .padding(.vertical, 6)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .tactileWellPill(palette)
+
+                        Button {
+                            controller.copyFleetToken()
+                        } label: {
+                            HStack(spacing: 4) {
+                                Image(systemName: controller.copiedFleetTokenFeedback ? "checkmark" : "key.fill")
+                                    .font(.system(size: 9.5, weight: .semibold))
+                                Text(controller.copiedFleetTokenFeedback ? "Copied" : "Copy Key")
+                                    .font(.system(size: 10.5, weight: .semibold))
+                            }
+                            .foregroundStyle(controller.copiedFleetTokenFeedback ? palette.emerald : palette.ink)
+                            .padding(.horizontal, 11)
+                            .padding(.vertical, 6)
+                            .tactileRaised(palette, cornerRadius: 12)
+                        }
+                        .buttonStyle(.plain)
+                    }
+
+                    TactileRecessedField(
+                        placeholder: "0.0.0.0:8454",
+                        text: $controller.draftConfig.fleetListenAddress,
+                        palette: palette,
+                        trailingTag: "LINK F"
+                    ) {
+                        controller.saveSettings()
+                    }
+                    .onChange(of: controller.draftConfig.fleetListenAddress) { _, _ in
+                        controller.saveSettings()
+                    }
+                }
+                .padding(10)
+                .tactileWell(palette, cornerRadius: 16)
+            } else if controller.draftConfig.role == .nodeJoin {
+                VStack(alignment: .leading, spacing: 8) {
+                    TactileRockerSwitch(
+                        isOn: $controller.draftConfig.followHeadModel,
+                        palette: palette,
+                        label: "Follow Head Model"
+                    )
+                    .onChange(of: controller.draftConfig.followHeadModel) { _, _ in
+                        controller.saveSettings()
+                    }
+
+                    TactileRecessedField(
+                        placeholder: "Auto-discover via mDNS (or host:8454)",
+                        text: $controller.draftConfig.joinHeadAddress,
+                        palette: palette,
+                        trailingTag: "HEAD"
+                    ) {
+                        controller.saveSettings()
+                    }
+                    .onChange(of: controller.draftConfig.joinHeadAddress) { _, _ in
+                        controller.saveSettings()
+                    }
+
+                    if !controller.discoveredHeads.isEmpty {
+                        VStack(alignment: .leading, spacing: 5) {
+                            Text("DISCOVERED LAN HEADS")
+                                .font(.system(size: 8.5, weight: .semibold, design: .monospaced))
+                                .foregroundStyle(palette.inkMuted)
+                            ScrollView(.horizontal, showsIndicators: false) {
+                                HStack(spacing: 6) {
+                                    ForEach(controller.discoveredHeads) { head in
+                                        Button {
+                                            controller.joinDiscoveredHead(head, autoStart: true)
+                                        } label: {
+                                            HStack(spacing: 5) {
+                                                Circle()
+                                                    .fill(palette.opticalIce)
+                                                    .frame(width: 5, height: 5)
+                                                Text(head.instanceName)
+                                                    .font(.system(size: 10.5, weight: .semibold))
+                                                    .foregroundStyle(palette.ink)
+                                                Text(head.linkFEndpoint)
+                                                    .font(.system(size: 9.5, design: .monospaced))
+                                                    .foregroundStyle(palette.inkSecondary)
+                                            }
+                                            .padding(.horizontal, 9)
+                                            .padding(.vertical, 5)
+                                            .tactileRaised(palette, cornerRadius: 11)
+                                        }
+                                        .buttonStyle(.plain)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                .padding(10)
+                .tactileWell(palette, cornerRadius: 16)
+            }
         }
     }
 
@@ -350,63 +649,108 @@ struct MenuBarPopoverView: View {
                 }
             }
 
-            VStack(spacing: 8) {
+            VStack(spacing: 9) {
                 paramRow("Lanes (--max-batch)") {
-                    Stepper("\(controller.draftConfig.maxBatch)", value: $controller.draftConfig.maxBatch, in: 1...32)
-                        .font(.caption.monospacedDigit())
-                        .onChange(of: controller.draftConfig.maxBatch) { _, _ in controller.saveSettings() }
+                    TactileStepperPill(
+                        value: $controller.draftConfig.maxBatch,
+                        range: 1...32,
+                        palette: palette
+                    )
+                    .onChange(of: controller.draftConfig.maxBatch) { _, _ in
+                        controller.saveSettings()
+                    }
                 }
 
                 paramRow("Context (--max-context)") {
-                    TextField("auto", text: $controller.draftConfig.maxContext)
-                        .textFieldStyle(.roundedBorder)
-                        .frame(width: 92)
-                        .font(.caption.monospacedDigit())
-                        .onChange(of: controller.draftConfig.maxContext) { _, _ in controller.saveSettings() }
+                    TactileRecessedField(
+                        placeholder: "auto",
+                        text: $controller.draftConfig.maxContext,
+                        palette: palette,
+                        width: 118,
+                        trailingTag: "CTX"
+                    ) {
+                        controller.saveSettings()
+                    }
+                    .onChange(of: controller.draftConfig.maxContext) { _, _ in
+                        controller.saveSettings()
+                    }
                 }
 
                 paramRow("Speculation") {
-                    Picker("Spec", selection: $controller.draftConfig.speculate) {
-                        ForEach(SpeculateOption.allCases) { opt in
-                            Text(opt.displayName).tag(opt)
-                        }
+                    TactileSegmentedControl(
+                        options: SpeculateOption.allCases,
+                        selection: $controller.draftConfig.speculate,
+                        palette: palette,
+                        horizontalPadding: 8,
+                        verticalPadding: 4.5
+                    ) { compactSpecLabel($0) }
+                    .onChange(of: controller.draftConfig.speculate) { _, _ in
+                        controller.saveSettings()
                     }
-                    .labelsHidden()
-                    .controlSize(.small)
-                    .frame(width: 122)
-                    .onChange(of: controller.draftConfig.speculate) { _, _ in controller.saveSettings() }
                 }
 
-                paramRow("KV Cache Bits") {
-                    HStack(spacing: 6) {
-                        Picker("KV", selection: $controller.draftConfig.kvBits) {
-                            ForEach(KVBitsOption.allCases) { opt in
-                                Text(opt.displayName).tag(opt)
-                            }
-                        }
-                        .labelsHidden()
-                        .controlSize(.small)
-                        .frame(width: 96)
-                        .onChange(of: controller.draftConfig.kvBits) { _, _ in controller.saveSettings() }
-
+                VStack(alignment: .leading, spacing: 5) {
+                    HStack {
+                        Text("KV Cache Bits")
+                            .font(.system(size: 11.5, weight: .medium))
+                            .foregroundStyle(palette.inkSecondary)
                         if let eff = controller.props?.effectiveKVPool {
                             TactileMicroTag(text: "eff \(eff)", palette: palette)
                         }
+                        Spacer()
+                    }
+                    TactileSegmentedControl(
+                        options: KVBitsOption.allCases,
+                        selection: $controller.draftConfig.kvBits,
+                        palette: palette,
+                        horizontalPadding: 8,
+                        verticalPadding: 4.5,
+                        expandEqually: true
+                    ) { compactKVBitsLabel($0) }
+                    .onChange(of: controller.draftConfig.kvBits) { _, _ in
+                        controller.saveSettings()
                     }
                 }
 
                 paramRow("Port & Parking") {
                     HStack(spacing: 10) {
-                        TextField("8453", value: $controller.draftConfig.port, format: .number.grouping(.never))
-                            .textFieldStyle(.roundedBorder)
-                            .frame(width: 62)
-                            .font(.caption.monospacedDigit())
-                            .onChange(of: controller.draftConfig.port) { _, _ in controller.saveSettings() }
+                        TactileRecessedField(
+                            placeholder: "8453",
+                            text: $portText,
+                            palette: palette,
+                            width: 102,
+                            trailingTag: "PORT"
+                        ) {
+                            commitPortText()
+                        }
+                        .onAppear {
+                            portText = String(controller.draftConfig.port)
+                        }
+                        .onChange(of: controller.draftConfig.port) { _, newPort in
+                            if Int(portText) != newPort {
+                                portText = String(newPort)
+                            }
+                        }
+                        .onChange(of: portText) { _, newValue in
+                            let digits = newValue.filter(\.isNumber)
+                            if digits != newValue {
+                                portText = digits
+                                return
+                            }
+                            if let parsed = Int(digits), parsed > 0, parsed <= 65535, parsed != controller.draftConfig.port {
+                                controller.draftConfig.port = parsed
+                                controller.saveSettings()
+                            }
+                        }
 
-                        Toggle("Park", isOn: $controller.draftConfig.park)
-                            .toggleStyle(.checkbox)
-                            .font(.caption)
-                            .onChange(of: controller.draftConfig.park) { _, _ in controller.saveSettings() }
+                        TactileRockerSwitch(
+                            isOn: $controller.draftConfig.park,
+                            palette: palette,
+                            label: "Park"
+                        )
+                        .onChange(of: controller.draftConfig.park) { _, _ in
+                            controller.saveSettings()
+                        }
                     }
                 }
             }
@@ -569,13 +913,28 @@ struct MenuBarPopoverView: View {
 
             Text("·").foregroundStyle(palette.inkMuted)
 
-            Toggle("Login", isOn: Binding(
-                get: { controller.launchAtLogin },
-                set: { _ in controller.toggleLoginItem() }
-            ))
-            .toggleStyle(.checkbox)
-            .font(.system(size: 11))
-            .foregroundStyle(palette.inkSecondary)
+            Button {
+                controller.toggleLoginItem()
+            } label: {
+                HStack(spacing: 5) {
+                    Circle()
+                        .fill(controller.launchAtLogin ? palette.coral : palette.inkMuted.opacity(0.45))
+                        .frame(width: 5.5, height: 5.5)
+                        .shadow(
+                            color: controller.launchAtLogin ? palette.coral.opacity(0.55) : .clear,
+                            radius: controller.launchAtLogin ? 3 : 0
+                        )
+                    Text("Login")
+                        .font(.system(size: 10.5, weight: controller.launchAtLogin ? .semibold : .medium))
+                        .foregroundStyle(controller.launchAtLogin ? palette.ink : palette.inkSecondary)
+                }
+                .padding(.horizontal, 8)
+                .padding(.vertical, 3.5)
+                .tactileWellPill(palette)
+                .contentShape(Capsule())
+            }
+            .buttonStyle(.plain)
+            .help(controller.launchAtLogin ? "Disable launch at login" : "Enable launch at login")
 
             Spacer()
 
@@ -620,6 +979,73 @@ struct MenuBarPopoverView: View {
 
     // MARK: - Formatting & Derived Labels
 
+    private var heroTotemKind: FleetTotemKind {
+        switch controller.effectiveRole {
+        case .standalone:
+            return .standalone
+        case .fleetHead:
+            return .fleetHead(connectedCount: controller.fleetNodes.filter(\.up).count)
+        case .nodeJoin:
+            return .joinedNode(
+                activeLanes: controller.activeConfig.maxBatch,
+                maxLanes: max(controller.activeConfig.maxBatch, 1),
+                isUp: controller.state.isRunning
+            )
+        }
+    }
+
+    private func roleRowTotemKind(for role: MachineRole) -> FleetTotemKind {
+        switch role {
+        case .standalone:
+            return .standalone
+        case .fleetHead:
+            return .fleetHead(connectedCount: controller.fleetNodes.filter(\.up).count)
+        case .nodeJoin:
+            return .joinedNode(
+                activeLanes: controller.draftConfig.maxBatch,
+                maxLanes: max(controller.draftConfig.maxBatch, 1),
+                isUp: controller.effectiveRole == .nodeJoin ? controller.state.isRunning : true
+            )
+        }
+    }
+
+    private func roleIconName(_ role: MachineRole) -> String {
+        switch role {
+        case .standalone: "cpu"
+        case .fleetHead: "point.3.connected.trianglepath.dotted"
+        case .nodeJoin: "arrow.triangle.branch"
+        }
+    }
+
+    private func compactSpecLabel(_ opt: SpeculateOption) -> String {
+        switch opt {
+        case .auto: "Auto"
+        case .off: "Off"
+        case .mtpHead: "MTP"
+        case .promptLookup: "Lookup"
+        }
+    }
+
+    private func compactKVBitsLabel(_ opt: KVBitsOption) -> String {
+        switch opt {
+        case .auto: "Auto"
+        case .q4: "Q4"
+        case .q8: "Q8"
+        case .f16: "F16"
+        case .q84: "8/4"
+        }
+    }
+
+    private func commitPortText() {
+        let digits = portText.filter(\.isNumber)
+        if let parsed = Int(digits), parsed > 0, parsed <= 65535 {
+            controller.draftConfig.port = parsed
+            controller.saveSettings()
+        } else {
+            portText = String(controller.draftConfig.port)
+        }
+    }
+
     private var heroReadoutValue: String {
         switch controller.state {
         case .pulling(let p):
@@ -631,10 +1057,12 @@ struct MenuBarPopoverView: View {
         case .stopped, .failed:
             return "IDLE"
         case .running:
-            if let tok = controller.primarySlot?.decodeTokS, tok > 0 {
+            let tok = controller.effectiveDecodeTokS
+            if tok > 0 {
                 return String(format: "%.1f", tok)
             }
-            if let kv = controller.primarySlot?.kvOccupancyPercent, kv > 0 {
+            let kv = controller.effectiveKVOccupancyPercent
+            if kv > 0 {
                 return String(format: "%.0f%%", kv)
             }
             return "0.0"
@@ -643,13 +1071,13 @@ struct MenuBarPopoverView: View {
 
     private var heroReadoutUnit: String {
         if case .running = controller.state {
-            if let tok = controller.primarySlot?.decodeTokS, tok > 0 {
-                return "tok/s"
+            if controller.effectiveDecodeTokS > 0 {
+                return controller.isFleetHeadActive ? "Σ tok/s" : "tok/s"
             }
-            if let kv = controller.primarySlot?.kvOccupancyPercent, kv > 0 {
+            if controller.effectiveKVOccupancyPercent > 0 {
                 return "KV"
             }
-            return "tok/s"
+            return controller.isFleetHeadActive ? "Σ tok/s" : "tok/s"
         }
         return ""
     }
@@ -657,6 +1085,10 @@ struct MenuBarPopoverView: View {
     private var heroReadoutCaption: String {
         switch controller.state {
         case .running(let adopted, let pid):
+            if controller.isFleetHeadActive {
+                let up = controller.fleetNodes.filter(\.up).count
+                return "FLEET AGGREGATE · \(up)/\(controller.fleetNodes.count) NODES UP"
+            }
             if let pid {
                 return adopted ? "DECODE RATE · ADOPTED PID \(pid)" : "DECODE RATE · PID \(pid)"
             }
@@ -725,9 +1157,12 @@ struct MenuBarPopoverView: View {
         case .kv:
             let pos = slot?.cachePosition ?? 0
             let maxCtx = controller.props?.maxContext ?? 0
+            if controller.isFleetHeadActive {
+                return String(format: "%.1f%% aggregate", controller.effectiveKVOccupancyPercent)
+            }
             return maxCtx > 0
                 ? "\(Formatters.compactTokens(Double(pos))) / \(Formatters.compactTokens(Double(maxCtx))) ctx"
-                : String(format: "%.1f%% used", slot?.kvOccupancyPercent ?? 0)
+                : String(format: "%.1f%% used", controller.effectiveKVOccupancyPercent)
         case .warm:
             return String(format: "%.1f%% (%@ warm)", controller.metrics.warmPrefixHitPercent, Formatters.compactTokens(controller.metrics.warmPrefixTokensTotal))
         case .ttft:

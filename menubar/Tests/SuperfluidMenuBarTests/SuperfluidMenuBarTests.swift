@@ -591,4 +591,245 @@ final class SuperfluidMenuBarTests: XCTestCase {
         XCTAssertEqual(q8.totalBytes, 36_000_000_000)
         XCTAssertEqual(q8.primaryFile, "UD-Q8_K_XL/Qwen3-30B-A3B-UD-Q8_K_XL-00001-of-00002.gguf")
     }
+
+    // MARK: - Fleet Token, CLI, Adoption & Telemetry
+
+    func testFleetTokenManagerAndNetworkID() throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("superfluid-fleet-token-test-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let tokenURL = tempDir.appendingPathComponent("fleet/token", isDirectory: false)
+        let generated = try FleetTokenManager.ensureToken(at: tokenURL)
+        XCTAssertEqual(generated.count, 64)
+        let hexChars = CharacterSet(charactersIn: "0123456789abcdef")
+        XCTAssertTrue(generated.unicodeScalars.allSatisfy { hexChars.contains($0) })
+
+        let attrs1 = try FileManager.default.attributesOfItem(atPath: tokenURL.path)
+        XCTAssertEqual((attrs1[.posixPermissions] as? NSNumber)?.intValue, 0o600)
+
+        let secondRead = try FleetTokenManager.ensureToken(at: tokenURL)
+        XCTAssertEqual(secondRead, generated)
+
+        try FleetTokenManager.writeToken("  \t 0123456789abcdef \n ", at: tokenURL)
+        XCTAssertEqual(FleetTokenManager.readToken(at: tokenURL), "0123456789abcdef")
+        let attrs2 = try FileManager.default.attributesOfItem(atPath: tokenURL.path)
+        XCTAssertEqual((attrs2[.posixPermissions] as? NSNumber)?.intValue, 0o600)
+
+        let netID1 = try XCTUnwrap(FleetTokenManager.networkID(for: "0123456789abcdef"))
+        let netID2 = try XCTUnwrap(FleetTokenManager.networkID(for: "0123456789abcdef"))
+        XCTAssertEqual(netID1, netID2)
+        XCTAssertEqual(netID1.count, 16)
+        XCTAssertTrue(netID1.unicodeScalars.allSatisfy { hexChars.contains($0) })
+        XCTAssertNotEqual(netID1, "0123456789abcdef")
+        XCTAssertFalse(netID1.contains("0123456789abcdef"))
+
+        let generatedNetID = try XCTUnwrap(FleetTokenManager.networkID(for: generated))
+        XCTAssertFalse(generatedNetID.contains(generated))
+        XCTAssertFalse(generated.contains(generatedNetID))
+
+        let mutatedNetID = try XCTUnwrap(FleetTokenManager.networkID(for: "0123456789abcdee"))
+        XCTAssertNotEqual(netID1, mutatedNetID)
+        XCTAssertNil(FleetTokenManager.networkID(for: "   "))
+    }
+
+    func testFleetCLIArgumentBuilderHeadAndNodeJoin() {
+        let headConfig = ServerConfig(
+            role: .fleetHead,
+            model: "basecompute/Qwen4-35B-A3B:default-q4",
+            host: "0.0.0.0",
+            port: 8453,
+            maxBatch: 4,
+            kvBits: .q8,
+            park: true,
+            pressureHigh: 75,
+            fleetListenAddress: "0.0.0.0:8454",
+            fleetDialPeers: "10.0.0.12:8454,10.0.0.13:8454",
+            fleetPolicy: .leastLoaded,
+            fleetPoolHigh: 88
+        )
+        let headArgs = CLIArgumentBuilder.buildLaunchArguments(for: headConfig)
+        XCTAssertEqual(headArgs, [
+            "serve",
+            "basecompute/Qwen4-35B-A3B:default-q4",
+            "--no-tui",
+            "--http", "0.0.0.0:8453",
+            "--fleet-listen", "0.0.0.0:8454",
+            "--fleet", "10.0.0.12:8454,10.0.0.13:8454",
+            "--fleet-policy", "least-loaded",
+            "--fleet-pool-high", "88"
+        ])
+        XCTAssertFalse(headArgs.contains("--kv-bits"))
+        XCTAssertFalse(headArgs.contains("--pressure-high"))
+        XCTAssertFalse(headArgs.contains("--max-batch"))
+        XCTAssertFalse(headArgs.contains("--park"))
+
+        let followJoinConfig = ServerConfig(
+            role: .nodeJoin,
+            model: "basecompute/Qwen4-35B-A3B:default-q4",
+            maxBatch: 2,
+            osPressure: false,
+            pressureHigh: 75,
+            joinHeadAddress: "10.0.0.5:8454",
+            followHeadModel: true
+        )
+        let followArgs = CLIArgumentBuilder.buildLaunchArguments(for: followJoinConfig)
+        XCTAssertEqual(Array(followArgs.prefix(3)), ["node", "join", "10.0.0.5:8454"])
+        XCTAssertFalse(followArgs.contains("--model"))
+        XCTAssertFalse(followArgs.contains("--no-tui"))
+        XCTAssertFalse(followArgs.contains("--http"))
+        XCTAssertFalse(followArgs.contains("--os-pressure"))
+        XCTAssertFalse(followArgs.contains("--no-os-pressure"))
+        XCTAssertFalse(followArgs.contains("--pressure-high"))
+
+        let explicitJoinConfig = ServerConfig(
+            role: .nodeJoin,
+            model: "basecompute/Qwen4-35B-A3B:default-q4",
+            maxBatch: 4,
+            kvBits: .q8,
+            park: true,
+            joinHeadAddress: "10.0.0.5:8454",
+            nodeIdentity: "m4-book",
+            followHeadModel: false
+        )
+        let explicitArgs = CLIArgumentBuilder.buildLaunchArguments(for: explicitJoinConfig)
+        XCTAssertEqual(explicitArgs, [
+            "node", "join",
+            "10.0.0.5:8454",
+            "--model", "basecompute/Qwen4-35B-A3B:default-q4",
+            "--identity", "m4-book",
+            "--max-batch", "4",
+            "--kv-bits", "8",
+            "--speculate", "off",
+            "--park"
+        ])
+    }
+
+    func testProcessAdoptionFleetHeadAndNodeJoin() throws {
+        let headPS = """
+          1     0    5120 /sbin/launchd
+        710     1   18432 superfluid serve basecompute/Qwen4-35B-A3B --http 0.0.0.0:8453 --fleet-listen 0.0.0.0:8454 --fleet-policy least-loaded --fleet-pool-high 88
+        """
+        let adoptedHead = try XCTUnwrap(
+            ProcessAdoptionParser.parsePSOutput(headPS, targetHost: "127.0.0.1", targetPort: 8453)
+        )
+        XCTAssertEqual(adoptedHead.pid, 710)
+        XCTAssertEqual(adoptedHead.parsedConfig.role, .fleetHead)
+        XCTAssertEqual(adoptedHead.parsedConfig.model, "basecompute/Qwen4-35B-A3B")
+        XCTAssertEqual(adoptedHead.parsedConfig.host, "0.0.0.0")
+        XCTAssertEqual(adoptedHead.parsedConfig.port, 8453)
+        XCTAssertEqual(adoptedHead.parsedConfig.fleetListenAddress, "0.0.0.0:8454")
+        XCTAssertEqual(adoptedHead.parsedConfig.fleetPolicy, .leastLoaded)
+        XCTAssertEqual(adoptedHead.parsedConfig.fleetPoolHigh, 88)
+
+        let joinPS = """
+          1     0    5120 /sbin/launchd
+        820     1   24576 superfluid node join 10.0.0.5:8454 --model mlx-community/Qwen3-8B-4bit --identity m4-max --max-batch 4 --park
+        """
+        let adoptedJoin = try XCTUnwrap(
+            ProcessAdoptionParser.parsePSOutput(joinPS, targetHost: "127.0.0.1", targetPort: 8453)
+        )
+        XCTAssertEqual(adoptedJoin.pid, 820)
+        XCTAssertEqual(adoptedJoin.parsedConfig.role, .nodeJoin)
+        XCTAssertEqual(adoptedJoin.parsedConfig.joinHeadAddress, "10.0.0.5:8454")
+        XCTAssertFalse(adoptedJoin.parsedConfig.followHeadModel)
+        XCTAssertEqual(adoptedJoin.parsedConfig.model, "mlx-community/Qwen3-8B-4bit")
+        XCTAssertEqual(adoptedJoin.parsedConfig.nodeIdentity, "m4-max")
+        XCTAssertEqual(adoptedJoin.parsedConfig.maxBatch, 4)
+        XCTAssertTrue(adoptedJoin.parsedConfig.park)
+    }
+
+    func testPrometheusFleetMetricsAndFleetModelsDecoding() throws {
+        let prom = """
+        superfluid_fleet_head_info{host="studio",models="qwen,gemma"} 1
+        superfluid_fleet_node_up{node="m4-max",addr="10.0.0.6:9001",model="qwen,gemma"} 1
+        superfluid_fleet_node_lanes{node="m4-max",addr="10.0.0.6:9001"} 8
+        superfluid_fleet_node_lanes_active{node="m4-max",addr="10.0.0.6:9001"} 3
+        superfluid_fleet_node_queue_depth{node="m4-max",addr="10.0.0.6:9001"} 2
+        superfluid_fleet_node_pool_blocks_used{node="m4-max",addr="10.0.0.6:9001"} 4096
+        superfluid_fleet_node_pool_blocks_total{node="m4-max",addr="10.0.0.6:9001"} 8192
+        superfluid_fleet_node_decode_tokens_total{node="m4-max",addr="10.0.0.6:9001"} 12345
+        """
+        let metrics = PrometheusParser.parse(prom)
+        XCTAssertTrue(metrics.isFleetHead)
+        XCTAssertEqual(metrics.fleetHeadHost, "studio")
+        XCTAssertEqual(metrics.fleetHeadModels, ["qwen", "gemma"])
+        XCTAssertEqual(metrics.fleetNodeMetrics.count, 1)
+
+        let nodeMetric = try XCTUnwrap(metrics.fleetNodeMetrics.first)
+        XCTAssertEqual(nodeMetric.name, "m4-max")
+        XCTAssertEqual(nodeMetric.addr, "10.0.0.6:9001")
+        XCTAssertEqual(nodeMetric.models, ["qwen", "gemma"])
+        XCTAssertTrue(nodeMetric.up)
+        XCTAssertEqual(nodeMetric.lanes, 8)
+        XCTAssertEqual(nodeMetric.lanesActive, 3)
+        XCTAssertEqual(nodeMetric.queueDepth, 2)
+        XCTAssertEqual(nodeMetric.kvBlocksUsed, 4096)
+        XCTAssertEqual(nodeMetric.kvBlocksTotal, 8192)
+        XCTAssertEqual(nodeMetric.decodeTokensTotal, 12345)
+
+        let healthJSON = #"{"status": "no_nodes", "nodes_up": 0, "nodes_known": 2}"#
+        let health = try JSONDecoder().decode(HealthResponse.self, from: Data(healthJSON.utf8))
+        XCTAssertFalse(health.isOK)
+        XCTAssertTrue(health.isWaitingForFleetNodes)
+        XCTAssertTrue(health.isAlive)
+        XCTAssertEqual(health.nodesUp, 0)
+        XCTAssertEqual(health.nodesKnown, 2)
+
+        let fleetNodesJSON = """
+        {
+          "object": "list",
+          "schema": 1,
+          "data": [
+            {
+              "name": "studio.local",
+              "addr": "10.0.0.10:8455",
+              "connection": "dialed",
+              "up": true,
+              "since": 1798500000,
+              "models": ["basecompute/Qwen4-35B-A3B:default-q4"],
+              "sessions": 2,
+              "lanes": 8,
+              "lanes_active": 3,
+              "queue_depth": 1,
+              "kv_blocks_used": 2500,
+              "kv_blocks_total": 10000,
+              "decode_tokens": 98765,
+              "max_context_tokens": 65536,
+              "max_lanes": 8
+            },
+            {
+              "name": "m4-book",
+              "addr": "10.0.0.11:8455",
+              "connection": "joined",
+              "up": true,
+              "since": 1798500100,
+              "models": ["basecompute/Qwen4-35B-A3B:default-q4"],
+              "sessions": 0,
+              "lanes": 4,
+              "lanes_active": 0,
+              "queue_depth": 0,
+              "kv_blocks_used": 0,
+              "kv_blocks_total": 0,
+              "decode_tokens": 0,
+              "max_context_tokens": 32768,
+              "max_lanes": 4
+            }
+          ]
+        }
+        """
+        let fleetNodes = try JSONDecoder().decode(FleetNodesListResponse.self, from: Data(fleetNodesJSON.utf8))
+        XCTAssertEqual(fleetNodes.object, "list")
+        XCTAssertEqual(fleetNodes.schema, 1)
+        XCTAssertEqual(fleetNodes.data.count, 2)
+
+        let dialedNode = fleetNodes.data[0]
+        XCTAssertTrue(dialedNode.isDialed)
+        XCTAssertEqual(dialedNode.kvOccupancyPercent, 25.0, accuracy: 0.001)
+        XCTAssertEqual(dialedNode.shortName, "studio")
+
+        let joinedNode = fleetNodes.data[1]
+        XCTAssertFalse(joinedNode.isDialed)
+        XCTAssertEqual(joinedNode.kvOccupancyPercent, 0.0, accuracy: 0.001)
+    }
 }

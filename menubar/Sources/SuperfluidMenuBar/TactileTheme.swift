@@ -33,6 +33,7 @@ struct TactilePalette: Equatable, Sendable {
     let raisedTop: Color
     let raisedBottom: Color
     let well: Color
+    let wellDeep: Color
 
     let ink: Color
     let inkSecondary: Color
@@ -49,6 +50,11 @@ struct TactilePalette: Equatable, Sendable {
     let chartBlue: Color
     let chartCyan: Color
     let chartPurple: Color
+    let opticalIce: Color
+    let opticalIceBright: Color
+    let pearlAqua: Color
+    let pearlViolet: Color
+    let pearlRose: Color
 
     let outerHighlight: Color
     let outerShadow: Color
@@ -67,6 +73,7 @@ struct TactilePalette: Equatable, Sendable {
         raisedTop: Color(hex: 0xF5F7FA),
         raisedBottom: Color(hex: 0xE2E7ED),
         well: Color(hex: 0xD8DDE4),
+        wellDeep: Color(hex: 0xD0D6DF),
         ink: Color(hex: 0x181A1E),
         inkSecondary: Color(hex: 0x656D7A),
         inkMuted: Color(hex: 0x8A92A0),
@@ -80,6 +87,11 @@ struct TactilePalette: Equatable, Sendable {
         chartBlue: Color(hex: 0x2D6CDF),
         chartCyan: Color(hex: 0x1792A4),
         chartPurple: Color(hex: 0x7A4DD8),
+        opticalIce: Color(hex: 0x4A90E6),
+        opticalIceBright: Color(hex: 0xFFFFFF),
+        pearlAqua: Color(hex: 0x58BCEE),
+        pearlViolet: Color(hex: 0xB890F8),
+        pearlRose: Color(hex: 0xF4A6CA),
         outerHighlight: Color.white.opacity(0.90),
         outerShadow: Color(red: 168 / 255, green: 178 / 255, blue: 193 / 255).opacity(0.56),
         innerShadowDark: Color(red: 164 / 255, green: 174 / 255, blue: 189 / 255).opacity(0.68),
@@ -98,6 +110,7 @@ struct TactilePalette: Equatable, Sendable {
         raisedTop: Color(hex: 0x2D323A),
         raisedBottom: Color(hex: 0x202329),
         well: Color(hex: 0x15171B),
+        wellDeep: Color(hex: 0x101216),
         ink: Color(hex: 0xEFF2F6),
         inkSecondary: Color(hex: 0x9199A7),
         inkMuted: Color(hex: 0x69717F),
@@ -111,6 +124,11 @@ struct TactilePalette: Equatable, Sendable {
         chartBlue: Color(hex: 0x5B9BFF),
         chartCyan: Color(hex: 0x3CCCE0),
         chartPurple: Color(hex: 0xA882FF),
+        opticalIce: Color(hex: 0xA8D6FF),
+        opticalIceBright: Color(hex: 0xF4FBFF),
+        pearlAqua: Color(hex: 0x9BE8FF),
+        pearlViolet: Color(hex: 0xE2BEFF),
+        pearlRose: Color(hex: 0xFFCCE2),
         outerHighlight: Color.white.opacity(0.055),
         outerShadow: Color.black.opacity(0.66),
         innerShadowDark: Color.black.opacity(0.80),
@@ -202,6 +220,18 @@ extension View {
                     palette.well
                         .shadow(.inner(color: palette.innerShadowDark, radius: 4.5, x: 2.5, y: 2.5))
                         .shadow(.inner(color: palette.innerShadowLight, radius: 4.5, x: -2.5, y: -2.5))
+                )
+        )
+    }
+
+    /// Deeper physical recessed inset well using SwiftUI inner shadows.
+    func tactileWellDeep(_ palette: TactilePalette, cornerRadius: CGFloat = 20) -> some View {
+        background(
+            RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                .fill(
+                    palette.wellDeep
+                        .shadow(.inner(color: palette.innerShadowDark, radius: 5.5, x: 3, y: 3))
+                        .shadow(.inner(color: palette.innerShadowLight, radius: 5.5, x: -3, y: -3))
                 )
         )
     }
@@ -343,22 +373,46 @@ struct TactileSegmentedControl<Option: Identifiable & Hashable>: View {
     let palette: TactilePalette
     var horizontalPadding: CGFloat = 12
     var verticalPadding: CGFloat = 5
+    var expandEqually: Bool = false
     let label: (Option) -> String
+
+    @Namespace private var segmentNamespace
+
+    init(
+        options: [Option],
+        selection: Binding<Option>,
+        palette: TactilePalette,
+        horizontalPadding: CGFloat = 12,
+        verticalPadding: CGFloat = 5,
+        expandEqually: Bool = false,
+        label: @escaping (Option) -> String
+    ) {
+        self.options = options
+        self._selection = selection
+        self.palette = palette
+        self.horizontalPadding = horizontalPadding
+        self.verticalPadding = verticalPadding
+        self.expandEqually = expandEqually
+        self.label = label
+    }
 
     var body: some View {
         HStack(spacing: 2) {
             ForEach(options) { option in
                 let isSelected = selection == option
                 Button {
-                    withAnimation(.spring(response: 0.22, dampingFraction: 0.85)) {
+                    withAnimation(.spring(response: 0.34, dampingFraction: 0.82)) {
                         selection = option
                     }
                 } label: {
                     Text(label(option))
                         .font(.system(size: 11.5, weight: isSelected ? .semibold : .medium))
                         .foregroundStyle(isSelected ? palette.ink : palette.inkSecondary)
+                        .scaleEffect(isSelected ? 1.0 : 0.965)
+                        .opacity(isSelected ? 1.0 : 0.74)
                         .padding(.horizontal, horizontalPadding)
                         .padding(.vertical, verticalPadding)
+                        .frame(maxWidth: expandEqually ? .infinity : nil)
                         .background {
                             if isSelected {
                                 Capsule(style: .continuous)
@@ -366,6 +420,7 @@ struct TactileSegmentedControl<Option: Identifiable & Hashable>: View {
                                     .overlay(Capsule().stroke(palette.bevelGradient, lineWidth: 0.8))
                                     .shadow(color: palette.outerHighlight, radius: 4, x: -2, y: -2)
                                     .shadow(color: palette.outerShadow, radius: 5, x: 2.5, y: 3)
+                                    .matchedGeometryEffect(id: "tactileSegmentThumb", in: segmentNamespace)
                             }
                         }
                         .contentShape(Capsule())
@@ -374,6 +429,202 @@ struct TactileSegmentedControl<Option: Identifiable & Hashable>: View {
             }
         }
         .padding(3.5)
+        .tactileWellPill(palette)
+    }
+}
+
+struct TactileSledRow<Content: View>: View {
+    let isSelected: Bool
+    let namespace: Namespace.ID
+    var sledID: String = "tactileSelectionSled"
+    let palette: TactilePalette
+    var cornerRadius: CGFloat = 16
+    var showCoralEdge: Bool = true
+    let action: () -> Void
+    @ViewBuilder let content: () -> Content
+
+    init(
+        isSelected: Bool,
+        namespace: Namespace.ID,
+        sledID: String = "tactileSelectionSled",
+        palette: TactilePalette,
+        cornerRadius: CGFloat = 16,
+        showCoralEdge: Bool = true,
+        action: @escaping () -> Void,
+        @ViewBuilder content: @escaping () -> Content
+    ) {
+        self.isSelected = isSelected
+        self.namespace = namespace
+        self.sledID = sledID
+        self.palette = palette
+        self.cornerRadius = cornerRadius
+        self.showCoralEdge = showCoralEdge
+        self.action = action
+        self.content = content
+    }
+
+    var body: some View {
+        Button {
+            withAnimation(.spring(response: 0.35, dampingFraction: 0.82)) {
+                action()
+            }
+        } label: {
+            content()
+                .scaleEffect(isSelected ? 1.0 : 0.982)
+                .opacity(isSelected ? 1.0 : 0.66)
+                .offset(x: isSelected ? 1.5 : 0)
+                .background {
+                    if isSelected {
+                        RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                            .fill(palette.raisedGradient)
+                            .overlay(
+                                RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                                    .stroke(palette.bevelGradient, lineWidth: 1)
+                            )
+                            .overlay(alignment: .leading) {
+                                if showCoralEdge {
+                                    Capsule(style: .continuous)
+                                        .fill(palette.coral)
+                                        .frame(width: 3)
+                                        .padding(.vertical, 8)
+                                        .padding(.leading, 4)
+                                        .shadow(color: palette.coral.opacity(0.55), radius: 4)
+                                }
+                            }
+                            .shadow(color: palette.outerHighlight, radius: 6, x: -3, y: -3)
+                            .shadow(color: palette.outerShadow, radius: 8, x: 4, y: 5)
+                            .matchedGeometryEffect(id: sledID, in: namespace)
+                    }
+                }
+                .contentShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
+        }
+        .buttonStyle(.plain)
+    }
+}
+
+struct TactileRockerSwitch: View {
+    @Binding var isOn: Bool
+    let palette: TactilePalette
+    var label: String? = nil
+
+    var body: some View {
+        Button {
+            withAnimation(.spring(response: 0.30, dampingFraction: 0.80)) {
+                isOn.toggle()
+            }
+        } label: {
+            HStack(spacing: 8) {
+                ZStack {
+                    Circle()
+                        .fill(palette.raisedGradient)
+                        .overlay(Circle().stroke(palette.bevelGradient, lineWidth: 0.9))
+                        .shadow(color: palette.outerHighlight, radius: 3, x: -1.5, y: -1.5)
+                        .shadow(color: palette.outerShadow, radius: 4, x: 2, y: 2.5)
+                        .overlay {
+                            Circle()
+                                .fill(isOn ? palette.coral : palette.inkMuted)
+                                .frame(width: 5.5, height: 5.5)
+                                .shadow(
+                                    color: isOn ? palette.coral.opacity(0.65) : .clear,
+                                    radius: isOn ? 3.5 : 0
+                                )
+                        }
+                        .frame(width: 20, height: 20)
+                        .offset(x: isOn ? 11 : -11)
+                        .animation(.spring(response: 0.30, dampingFraction: 0.80), value: isOn)
+                }
+                .frame(width: 48, height: 26)
+                .tactileWellPill(palette)
+
+                if let label {
+                    Text(label)
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(palette.ink)
+                }
+            }
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityValue(isOn ? "On" : "Off")
+    }
+}
+
+struct TactileStepperPill: View {
+    @Binding var value: Int
+    let range: ClosedRange<Int>
+    var step: Int = 1
+    var suffix: String = ""
+    let palette: TactilePalette
+
+    private var canDecrement: Bool { value > range.lowerBound }
+    private var canIncrement: Bool { value < range.upperBound }
+
+    var body: some View {
+        HStack(spacing: 8) {
+            stepButton(systemImage: "minus", enabled: canDecrement) {
+                value = max(range.lowerBound, value - step)
+            }
+
+            Text("\(value)\(suffix)")
+                .font(.system(size: 11.5, weight: .semibold, design: .monospaced).monospacedDigit())
+                .foregroundStyle(palette.ink)
+                .frame(minWidth: 36)
+                .multilineTextAlignment(.center)
+
+            stepButton(systemImage: "plus", enabled: canIncrement) {
+                value = min(range.upperBound, value + step)
+            }
+        }
+        .padding(3.5)
+        .tactileWellPill(palette)
+    }
+
+    private func stepButton(systemImage: String, enabled: Bool, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Image(systemName: systemImage)
+                .font(.system(size: 9.5, weight: .semibold))
+                .foregroundStyle(enabled ? palette.ink : palette.inkMuted)
+                .frame(width: 22, height: 22)
+                .background(
+                    Circle()
+                        .fill(palette.raisedGradient)
+                        .overlay(Circle().stroke(palette.bevelGradient, lineWidth: 0.8))
+                        .shadow(color: palette.outerHighlight, radius: 3, x: -1.5, y: -1.5)
+                        .shadow(color: palette.outerShadow, radius: 4, x: 2, y: 2.5)
+                )
+                .contentShape(Circle())
+                .opacity(enabled ? 1.0 : 0.48)
+        }
+        .buttonStyle(.plain)
+        .disabled(!enabled)
+    }
+}
+
+struct TactileRecessedField: View {
+    let placeholder: String
+    @Binding var text: String
+    let palette: TactilePalette
+    var width: CGFloat? = nil
+    var trailingTag: String? = nil
+    var onSubmitAction: (() -> Void)? = nil
+
+    var body: some View {
+        HStack(spacing: 8) {
+            TextField(placeholder, text: $text)
+                .textFieldStyle(.plain)
+                .font(.system(size: 11.5, weight: .medium, design: .monospaced))
+                .foregroundStyle(palette.ink)
+                .onSubmit {
+                    onSubmitAction?()
+                }
+
+            if let trailingTag {
+                TactileMicroTag(text: trailingTag, palette: palette)
+            }
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 6)
+        .frame(width: width)
         .tactileWellPill(palette)
     }
 }

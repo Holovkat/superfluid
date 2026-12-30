@@ -5,6 +5,7 @@ import SwiftUI
 
 public enum StudioTab: String, CaseIterable, Identifiable, Sendable {
     case overview = "Overview"
+    case fleet = "Fleet"
     case charts = "Charts"
     case catalog = "Catalog"
     case folders = "Folders"
@@ -15,6 +16,7 @@ public enum StudioTab: String, CaseIterable, Identifiable, Sendable {
     public var icon: String {
         switch self {
         case .overview: "square.grid.2x2"
+        case .fleet: "point.3.connected.trianglepath.dotted"
         case .charts: "waveform.path.ecg"
         case .catalog: "square.stack.3d.down.right"
         case .folders: "folder.badge.gearshape"
@@ -58,6 +60,13 @@ final class ServiceController: NSObject, ObservableObject {
     @Published private(set) var props: PropsResponse?
     @Published private(set) var slots: [SlotInfo] = []
     @Published private(set) var metrics: PrometheusMetrics = PrometheusMetrics()
+    @Published private(set) var fleetNodes: [FleetNodeInfo] = []
+    @Published private(set) var discoveredHeads: [DiscoveredFleetHead] = []
+    @Published var selectedFleetNodeIndex: Int = 0
+    @Published private(set) var fleetToken: String = ""
+    @Published private(set) var fleetNetworkID: String = ""
+    @Published var copiedFleetTokenFeedback: Bool = false
+    @Published var opticalWaveTrigger: Int = 0
     @Published private(set) var adoptedInfo: AdoptedProcessInfo?
     @Published private(set) var systemMemory: SystemMemorySnapshot = SystemMemorySampler.sample()
     @Published private(set) var lastChecked: Date?
@@ -109,6 +118,8 @@ final class ServiceController: NSObject, ObservableObject {
     private let httpClient = SuperfluidHTTPClient()
     private let hfHubClient = HuggingFaceHubClient()
     private let telemetryStore = TelemetryStore()
+    private let bonjourBrowser = BonjourFleetBrowser()
+    private var previousNodeDecodeCounts: [String: (tokens: UInt64, at: Date)] = [:]
     private var hfSearchTask: Task<Void, Never>?
     private var copiedModelResetTask: Task<Void, Never>?
     private var managedProcess: Process?
@@ -130,6 +141,62 @@ final class ServiceController: NSObject, ObservableObject {
 
     var primarySlot: SlotInfo? {
         slots.first
+    }
+
+    var effectiveRole: MachineRole {
+        state.isRunning ? activeConfig.role : draftConfig.role
+    }
+
+    var isFleetHeadActive: Bool {
+        (state.isRunning && activeConfig.role == .fleetHead) || metrics.isFleetHead || !fleetNodes.isEmpty
+    }
+
+    var focusedFleetNode: FleetNodeInfo? {
+        guard !fleetNodes.isEmpty else { return nil }
+        if selectedFleetNodeIndex >= 0 && selectedFleetNodeIndex < fleetNodes.count {
+            return fleetNodes[selectedFleetNodeIndex]
+        }
+        return fleetNodes.first
+    }
+
+    var fleetTotalDecodeTokS: Double {
+        fleetNodes.reduce(0) { $0 + $1.liveDecodeTokS }
+    }
+
+    var fleetActiveLanes: Int {
+        fleetNodes.filter(\.up).reduce(0) { $0 + $1.lanesActive }
+    }
+
+    var fleetTotalLanes: Int {
+        fleetNodes.filter(\.up).reduce(0) { $0 + $1.effectiveMaxLanes }
+    }
+
+    var fleetAggregateKVUsed: UInt64 {
+        fleetNodes.filter(\.up).reduce(0) { $0 + $1.kvBlocksUsed }
+    }
+
+    var fleetAggregateKVTotal: UInt64 {
+        fleetNodes.filter(\.up).reduce(0) { $0 + $1.kvBlocksTotal }
+    }
+
+    var fleetAggregateKVOccupancyFraction: Double {
+        fleetAggregateKVTotal > 0 ? min(max(Double(fleetAggregateKVUsed) / Double(fleetAggregateKVTotal), 0), 1) : 0
+    }
+
+    var fleetAggregateKVOccupancyPercent: Double {
+        fleetAggregateKVOccupancyFraction * 100.0
+    }
+
+    var effectiveDecodeTokS: Double {
+        isFleetHeadActive ? fleetTotalDecodeTokS : (primarySlot?.decodeTokS ?? 0)
+    }
+
+    var effectiveKVOccupancyFraction: Double {
+        isFleetHeadActive ? fleetAggregateKVOccupancyFraction : (primarySlot?.kvOccupancyFraction ?? 0)
+    }
+
+    var effectiveKVOccupancyPercent: Double {
+        effectiveKVOccupancyFraction * 100.0
     }
 
     var activeModelDisplayName: String {
@@ -253,6 +320,15 @@ final class ServiceController: NSObject, ObservableObject {
         self.chartSamples = self.liveSamples
         self.pulseSnapshot = telemetryStore.pulseSnapshot()
 
+        let initialToken = FleetTokenManager.readToken() ?? ""
+        self.fleetToken = initialToken
+        self.fleetNetworkID = FleetTokenManager.networkID(for: initialToken) ?? ""
+
+        bonjourBrowser.onUpdate = { [weak self] heads in
+            self?.discoveredHeads = heads
+        }
+        bonjourBrowser.start()
+
         refreshCatalog(forceRefresh: false)
         refreshRuntimes()
         scanLocalFolders()
@@ -331,93 +407,164 @@ final class ServiceController: NSObject, ObservableObject {
         self.systemMemory = memSnap
         self.adoptedInfo = psInfo
 
-        // Determine endpoint to query: prefer adopted process's host:port if live, else activeConfig.
-        let probeBaseURL = psInfo?.parsedConfig.baseURL ?? baseURL
+        let isManagedRunning = managedProcess?.isRunning == true
+        let isNodeJoinProcess = (psInfo?.parsedConfig.role == .nodeJoin) || (isManagedRunning && activeConfig.role == .nodeJoin)
+        var fetchedMetrics: PrometheusMetrics? = nil
 
-        // Probe HTTP endpoints concurrently.
-        let client = self.httpClient
-        let httpResult = await Task.detached(priority: .utility) { () -> (HealthResponse?, PropsResponse?, [SlotInfo], PrometheusMetrics?) in
-            guard let health = try? await client.fetchHealth(baseURL: probeBaseURL) else {
-                return (nil, nil, [], nil)
-            }
-            async let propsTask = try? client.fetchProps(baseURL: probeBaseURL)
-            async let slotsTask = try? client.fetchSlots(baseURL: probeBaseURL)
-            async let metricsTask = try? client.fetchMetrics(baseURL: probeBaseURL)
-            let (p, s, m) = await (propsTask, slotsTask, metricsTask)
-            return (health, p, s ?? [], m)
-        }.value
-
-        let (fetchedHealth, fetchedProps, fetchedSlots, fetchedMetrics) = httpResult
-        self.lastChecked = Date()
-
-        if let fetchedHealth, fetchedHealth.isOK {
-            self.health = fetchedHealth
-            self.props = fetchedProps
-            self.slots = fetchedSlots
-            if let fetchedMetrics {
-                self.metrics = fetchedMetrics
-            }
-
-            let isManagedRunning = managedProcess?.isRunning == true
+        if isNodeJoinProcess {
             let adopted = !isManagedRunning
             let pid = isManagedRunning ? managedProcess?.processIdentifier : psInfo?.pid
 
-            if let psInfo, adopted {
+            if let psInfo, !isManagedRunning {
                 self.activeConfig = psInfo.parsedConfig
-                // On first launch (before user edits settings), mirror the adopted live server into draftConfig
-                // so the UI matches the running server cleanly without a false "Pending changes" warning.
                 if !self.hasAdoptedInitialServer {
                     self.draftConfig = psInfo.parsedConfig
                     self.hasAdoptedInitialServer = true
                     self.saveSettings()
                 }
-            } else if !isManagedRunning && !self.hasAdoptedInitialServer, let propModel = fetchedProps?.activeModelName {
-                var inferred = self.activeConfig
-                inferred.model = propModel
-                self.activeConfig = inferred
-                self.draftConfig = inferred
-                self.hasAdoptedInitialServer = true
             }
 
-            if case .draining = self.state {
-                // Stay in draining state until endpoint drops or process exits.
-            } else {
+            self.health = nil
+            self.props = nil
+            self.slots = []
+
+            switch self.state {
+            case .draining, .pulling:
+                break
+            default:
                 let wasRunning = self.state.isRunning
                 self.state = .running(adopted: adopted, pid: pid)
                 if !wasRunning {
-                    // Refresh downloaded models & local folders after a new pull/start lands.
                     self.refreshCatalog(forceRefresh: false)
                     self.scanLocalFolders()
                 }
             }
+
+            let remoteHeadURL = resolveRemoteFleetHeadHTTPURL(joinHeadAddress: self.activeConfig.joinHeadAddress)
+            let client = self.httpClient
+            var remoteNodes: [FleetNodeInfo] = []
+            if let remoteHeadURL {
+                let remoteResult = await Task.detached(priority: .utility) { () -> (PrometheusMetrics?, [FleetNodeInfo]) in
+                    async let metricsTask = try? client.fetchMetrics(baseURL: remoteHeadURL)
+                    async let nodesTask = try? client.fetchFleetNodes(baseURL: remoteHeadURL)
+                    let (m, n) = await (metricsTask, nodesTask)
+                    return (m, n ?? [])
+                }.value
+                fetchedMetrics = remoteResult.0
+                remoteNodes = remoteResult.1
+            }
+
+            let now = Date()
+            self.lastChecked = now
+            if let fetchedMetrics {
+                self.metrics = fetchedMetrics
+            }
+            self.updateFleetNodes(
+                rawNodes: remoteNodes,
+                metricSnapshots: fetchedMetrics?.fleetNodeMetrics ?? [],
+                now: now
+            )
         } else {
-            self.health = nil
-            self.props = nil
-            self.slots = []
-            if case .draining = self.state {
-                if psInfo == nil && managedProcess?.isRunning != true {
-                    self.state = .stopped
+            // Determine endpoint to query: prefer adopted process's host:port if live, else activeConfig.
+            let probeBaseURL = psInfo?.parsedConfig.baseURL ?? baseURL
+
+            // Probe HTTP endpoints concurrently.
+            let client = self.httpClient
+            let httpResult = await Task.detached(priority: .utility) { () -> (HealthResponse?, PropsResponse?, [SlotInfo], PrometheusMetrics?, [FleetNodeInfo]) in
+                guard let health = try? await client.fetchHealth(baseURL: probeBaseURL) else {
+                    return (nil, nil, [], nil, [])
                 }
-            } else if case .pulling = self.state {
-                if managedProcess?.isRunning != true {
-                    self.state = .stopped
+                async let propsTask = try? client.fetchProps(baseURL: probeBaseURL)
+                async let slotsTask = try? client.fetchSlots(baseURL: probeBaseURL)
+                async let metricsTask = try? client.fetchMetrics(baseURL: probeBaseURL)
+                async let fleetNodesTask = try? client.fetchFleetNodes(baseURL: probeBaseURL)
+                let (p, s, m, fn) = await (propsTask, slotsTask, metricsTask, fleetNodesTask)
+                return (health, p, s ?? [], m, fn ?? [])
+            }.value
+
+            let (fetchedHealth, fetchedProps, fetchedSlots, fetchedMetricsResult, fetchedNodes) = httpResult
+            let now = Date()
+            self.lastChecked = now
+            fetchedMetrics = fetchedMetricsResult
+
+            if let fetchedHealth, fetchedHealth.isAlive {
+                self.health = fetchedHealth
+                self.props = fetchedProps
+                self.slots = fetchedSlots
+                if let fetchedMetricsResult {
+                    self.metrics = fetchedMetricsResult
                 }
-            } else if case .starting = self.state {
-                if managedProcess?.isRunning != true && psInfo == nil {
-                    self.state = .stopped
+                self.updateFleetNodes(
+                    rawNodes: fetchedNodes,
+                    metricSnapshots: fetchedMetricsResult?.fleetNodeMetrics ?? [],
+                    now: now
+                )
+
+                let adopted = !isManagedRunning
+                let pid = isManagedRunning ? managedProcess?.processIdentifier : psInfo?.pid
+
+                if let psInfo, adopted {
+                    self.activeConfig = psInfo.parsedConfig
+                    // On first launch (before user edits settings), mirror the adopted live server into draftConfig
+                    // so the UI matches the running server cleanly without a false "Pending changes" warning.
+                    if !self.hasAdoptedInitialServer {
+                        self.draftConfig = psInfo.parsedConfig
+                        self.hasAdoptedInitialServer = true
+                        self.saveSettings()
+                    }
+                } else if !isManagedRunning && !self.hasAdoptedInitialServer, let propModel = fetchedProps?.activeModelName {
+                    var inferred = self.activeConfig
+                    inferred.model = propModel
+                    self.activeConfig = inferred
+                    self.draftConfig = inferred
+                    self.hasAdoptedInitialServer = true
                 }
-            } else if case .failed = self.state {
-                // Keep failure banner visible until user retries or server comes up.
-            } else if psInfo != nil {
-                // Process exists in ps but HTTP isn't ready yet (loading weights into Metal).
-                self.state = .starting
+
+                if case .draining = self.state {
+                    // Stay in draining state until endpoint drops or process exits.
+                } else {
+                    let wasRunning = self.state.isRunning
+                    self.state = .running(adopted: adopted, pid: pid)
+                    if !wasRunning {
+                        // Refresh downloaded models & local folders after a new pull/start lands.
+                        self.refreshCatalog(forceRefresh: false)
+                        self.scanLocalFolders()
+                    }
+                }
             } else {
-                self.state = .stopped
+                self.health = nil
+                self.props = nil
+                self.slots = []
+                self.fleetNodes = []
+                self.previousNodeDecodeCounts = [:]
+                self.selectedFleetNodeIndex = 0
+                if case .draining = self.state {
+                    if psInfo == nil && !isManagedRunning {
+                        self.state = .stopped
+                    }
+                } else if case .pulling = self.state {
+                    if !isManagedRunning {
+                        self.state = .stopped
+                    }
+                } else if case .starting = self.state {
+                    if !isManagedRunning && psInfo == nil {
+                        self.state = .stopped
+                    }
+                } else if case .failed = self.state {
+                    // Keep failure banner visible until user retries or server comes up.
+                } else if psInfo != nil {
+                    // Process exists in ps but HTTP isn't ready yet (loading weights into Metal).
+                    self.state = .starting
+                } else {
+                    self.state = .stopped
+                }
             }
         }
 
         // Record live telemetry sample to SQLite and memory ring buffer.
         let primarySlot = self.slots.first
+        let kvPoolUsed = self.isFleetHeadActive ? Int(self.fleetAggregateKVUsed) : (primarySlot?.kvPoolUsed ?? 0)
+        let kvPoolTotal = self.isFleetHeadActive ? Int(self.fleetAggregateKVTotal) : (primarySlot?.kvPoolTotal ?? 0)
         let sample = TelemetrySample(
             timestamp: memSnap.timestamp,
             systemUsedPercent: memSnap.usedPercent,
@@ -425,11 +572,11 @@ final class ServiceController: NSObject, ObservableObject {
             systemTotalGB: memSnap.totalGB,
             pressureLevel: memSnap.pressureLevel,
             workerRSSGB: psInfo?.workerRSSGigabytes ?? 0,
-            kvPoolUsed: primarySlot?.kvPoolUsed ?? 0,
-            kvPoolTotal: primarySlot?.kvPoolTotal ?? 0,
-            kvOccupancyPercent: primarySlot?.kvOccupancyPercent ?? 0,
+            kvPoolUsed: kvPoolUsed,
+            kvPoolTotal: kvPoolTotal,
+            kvOccupancyPercent: self.effectiveKVOccupancyPercent,
             prefillTokS: primarySlot?.prefillTokS ?? 0,
-            decodeTokS: primarySlot?.decodeTokS ?? 0,
+            decodeTokS: self.effectiveDecodeTokS,
             ttftMs: primarySlot?.ttftLastMs ?? 0,
             prefillTokensTotal: fetchedMetrics?.prefillTokensTotal ?? self.metrics.prefillTokensTotal,
             decodeTokensTotal: fetchedMetrics?.decodeTokensTotal ?? self.metrics.decodeTokensTotal,
@@ -498,7 +645,8 @@ final class ServiceController: NSObject, ObservableObject {
         }
 
         let config = draftConfig.normalized()
-        guard !config.model.isEmpty || !config.modelDir.isEmpty else {
+        let allowsEmptyModel = (config.role == .nodeJoin && config.followHeadModel)
+        guard allowsEmptyModel || !config.model.isEmpty || !config.modelDir.isEmpty else {
             actionError = "Select a model or model directory before starting."
             return
         }
@@ -506,6 +654,10 @@ final class ServiceController: NSObject, ObservableObject {
             state = .failed("superfluid CLI not found")
             actionError = SuperfluidCLIError.binaryNotFound.localizedDescription
             return
+        }
+
+        if config.role == .fleetHead {
+            ensureFleetToken()
         }
 
         actionError = nil
@@ -533,7 +685,7 @@ final class ServiceController: NSObject, ObservableObject {
 
             let process = Process()
             process.executableURL = URL(fileURLWithPath: binaryPath)
-            process.arguments = CLIArgumentBuilder.buildServeArguments(for: config)
+            process.arguments = CLIArgumentBuilder.buildLaunchArguments(for: config)
             process.environment = SuperfluidCLI.environment()
 
             let pipe = Pipe()
@@ -766,6 +918,194 @@ final class ServiceController: NSObject, ObservableObject {
         draftConfig.apply(preset: preset)
         hasAdoptedInitialServer = true
         saveSettings()
+    }
+
+    // MARK: - Fleet Mode Actions & Helpers
+
+    func setMachineRole(_ role: MachineRole) {
+        draftConfig.role = role
+        if role == .fleetHead {
+            ensureFleetToken()
+            if draftConfig.host == "127.0.0.1" {
+                draftConfig.host = "0.0.0.0"
+            }
+        }
+        hasAdoptedInitialServer = true
+        saveSettings()
+        opticalWaveTrigger += 1
+    }
+
+    func ensureFleetToken() {
+        if let token = try? FleetTokenManager.ensureToken() {
+            fleetToken = token
+            fleetNetworkID = FleetTokenManager.networkID(for: token) ?? ""
+        } else {
+            let token = FleetTokenManager.readToken() ?? ""
+            fleetToken = token
+            fleetNetworkID = FleetTokenManager.networkID(for: token) ?? ""
+        }
+    }
+
+    func updateFleetToken(_ raw: String) {
+        let cleaned = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleaned.isEmpty else { return }
+        do {
+            try FleetTokenManager.writeToken(cleaned)
+            fleetToken = cleaned
+            fleetNetworkID = FleetTokenManager.networkID(for: cleaned) ?? ""
+            actionError = nil
+        } catch {
+            actionError = "Failed to save fleet token: \(error.localizedDescription)"
+        }
+    }
+
+    func copyFleetToken() {
+        ensureFleetToken()
+        guard !fleetToken.isEmpty else { return }
+        let pasteboard = NSPasteboard.general
+        pasteboard.clearContents()
+        pasteboard.setString(fleetToken, forType: .string)
+        copiedFleetTokenFeedback = true
+        Task { [weak self] in
+            try? await Task.sleep(for: .seconds(1.5))
+            self?.copiedFleetTokenFeedback = false
+        }
+    }
+
+    func selectFleetNode(index: Int) {
+        let upperBound = max(fleetNodes.count, 1) - 1
+        selectedFleetNodeIndex = min(max(index, 0), upperBound)
+        opticalWaveTrigger += 1
+    }
+
+    func joinDiscoveredHead(_ head: DiscoveredFleetHead, autoStart: Bool = true) {
+        draftConfig.role = .nodeJoin
+        draftConfig.joinHeadAddress = head.linkFEndpoint
+        hasAdoptedInitialServer = true
+        saveSettings()
+        opticalWaveTrigger += 1
+        if autoStart {
+            if state.isRunning || state.isBusyTransition {
+                if case .pulling = state {
+                    cancelPull()
+                }
+                restartServer()
+            } else {
+                startServer()
+            }
+        }
+    }
+
+    func evictFleetNode(_ node: FleetNodeInfo) {
+        let client = httpClient
+        let baseURL = activeConfig.baseURL
+        let nodeName = node.name
+        Task { [weak self] in
+            guard let self else { return }
+            do {
+                try await client.removeFleetNode(name: nodeName, baseURL: baseURL)
+                await self.pollOnce()
+            } catch {
+                self.actionError = "Failed to evict node \(node.shortName): \(error.localizedDescription)"
+            }
+        }
+    }
+
+    private func updateFleetNodes(
+        rawNodes: [FleetNodeInfo],
+        metricSnapshots: [FleetNodeMetricSnapshot],
+        now: Date = Date()
+    ) {
+        var resolved: [FleetNodeInfo]
+        if !rawNodes.isEmpty {
+            resolved = rawNodes
+        } else if !metricSnapshots.isEmpty {
+            resolved = metricSnapshots.map { snap in
+                FleetNodeInfo(
+                    name: snap.name,
+                    addr: snap.addr,
+                    connection: "joined",
+                    up: snap.up,
+                    models: snap.models,
+                    lanes: snap.lanes,
+                    lanesActive: snap.lanesActive,
+                    queueDepth: snap.queueDepth,
+                    kvBlocksUsed: snap.kvBlocksUsed,
+                    kvBlocksTotal: snap.kvBlocksTotal,
+                    decodeTokens: snap.decodeTokensTotal,
+                    maxLanes: max(snap.lanes, max(snap.lanesActive, 1))
+                )
+            }
+        } else {
+            resolved = []
+        }
+
+        var nextCounts: [String: (tokens: UInt64, at: Date)] = [:]
+        for idx in resolved.indices {
+            var node = resolved[idx]
+            if let prev = previousNodeDecodeCounts[node.id] {
+                let elapsed = now.timeIntervalSince(prev.at)
+                if elapsed > 0.05 && node.decodeTokens >= prev.tokens {
+                    node.liveDecodeTokS = Double(node.decodeTokens - prev.tokens) / elapsed
+                } else {
+                    node.liveDecodeTokS = 0
+                }
+            } else {
+                node.liveDecodeTokS = 0
+            }
+            nextCounts[node.id] = (tokens: node.decodeTokens, at: now)
+            resolved[idx] = node
+        }
+        previousNodeDecodeCounts = nextCounts
+        fleetNodes = resolved
+
+        let upperBound = max(resolved.count, 1) - 1
+        if selectedFleetNodeIndex < 0 {
+            selectedFleetNodeIndex = 0
+        } else if selectedFleetNodeIndex > upperBound {
+            selectedFleetNodeIndex = upperBound
+        }
+    }
+
+    private func resolveRemoteFleetHeadHTTPURL(joinHeadAddress: String) -> URL? {
+        let cleaned = joinHeadAddress
+            .replacingOccurrences(of: "http://", with: "")
+            .replacingOccurrences(of: "https://", with: "")
+            .trimmingCharacters(in: CharacterSet(charactersIn: "/ "))
+        let joinHost = Self.extractHost(from: cleaned)
+
+        if !cleaned.isEmpty,
+           let match = discoveredHeads.first(where: {
+               $0.httpBaseURL != nil &&
+               ($0.linkFEndpoint.caseInsensitiveCompare(cleaned) == .orderedSame ||
+                (!joinHost.isEmpty && $0.cleanHost.caseInsensitiveCompare(joinHost) == .orderedSame))
+           }) {
+            return match.httpBaseURL
+        }
+
+        if !fleetNetworkID.isEmpty,
+           let netMatch = discoveredHeads.first(where: {
+               $0.httpBaseURL != nil && $0.networkID == fleetNetworkID
+           }) {
+            return netMatch.httpBaseURL
+        }
+
+        if !joinHost.isEmpty {
+            return URL(string: "http://\(joinHost):8453")
+        }
+        return nil
+    }
+
+    private static func extractHost(from endpoint: String) -> String {
+        guard !endpoint.isEmpty else { return "" }
+        if endpoint.hasPrefix("["), let closeBracket = endpoint.firstIndex(of: "]") {
+            return String(endpoint[endpoint.startIndex...closeBracket])
+        }
+        if let colon = endpoint.lastIndex(of: ":"),
+           endpoint.firstIndex(of: ":") == colon {
+            return String(endpoint[..<colon])
+        }
+        return endpoint
     }
 
     func isRuntimeReady(_ runtimeID: String) -> Bool {

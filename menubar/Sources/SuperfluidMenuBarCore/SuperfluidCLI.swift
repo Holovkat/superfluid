@@ -1,4 +1,7 @@
+import CryptoKit
+import Darwin
 import Foundation
+import Security
 
 public final class LockedLineBuffer: @unchecked Sendable {
     private let lock = NSLock()
@@ -249,9 +252,156 @@ public enum SuperfluidCLI {
     }
 }
 
+// MARK: - Fleet Shared Secret & Network ID Manager
+
+public enum FleetTokenManager {
+    public static func defaultTokenURL(
+        homeDirectory: String = FileManager.default.homeDirectoryForCurrentUser.path,
+        environment: [String: String] = ProcessInfo.processInfo.environment
+    ) -> URL {
+        let sfHome: String
+        if let custom = environment["SUPERFLUID_HOME"], !custom.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            sfHome = (custom as NSString).expandingTildeInPath
+        } else {
+            sfHome = "\(homeDirectory)/.superfluid"
+        }
+        return URL(fileURLWithPath: sfHome, isDirectory: true)
+            .appendingPathComponent("fleet", isDirectory: true)
+            .appendingPathComponent("token", isDirectory: false)
+    }
+
+    public static func readToken(at url: URL = defaultTokenURL()) -> String? {
+        guard let data = try? Data(contentsOf: url),
+              let str = String(data: data, encoding: .utf8)?
+                .trimmingCharacters(in: .whitespacesAndNewlines),
+              !str.isEmpty else {
+            return nil
+        }
+        return str
+    }
+
+    public static func writeToken(_ rawToken: String, at url: URL = defaultTokenURL()) throws {
+        let cleaned = rawToken.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleaned.isEmpty else { return }
+        let dir = url.deletingLastPathComponent()
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        try Data(cleaned.utf8).write(to: url, options: .atomic)
+        _ = Darwin.chmod(url.path, mode_t(0o600))
+    }
+
+    /// Reads the existing fleet token or mints 32 random bytes (64 hex chars, owner-only 0600),
+    /// matching `superfluid fleet token` in `fleet_token.rs`.
+    public static func ensureToken(at url: URL = defaultTokenURL()) throws -> String {
+        if let existing = readToken(at: url) {
+            return existing
+        }
+        var bytes = [UInt8](repeating: 0, count: 32)
+        let status = SecRandomCopyBytes(kSecRandomDefault, bytes.count, &bytes)
+        if status != errSecSuccess {
+            for i in bytes.indices {
+                bytes[i] = UInt8.random(in: 0...255)
+            }
+        }
+        let hex = bytes.map { String(format: "%02x", $0) }.joined()
+        try writeToken(hex, at: url)
+        return hex
+    }
+
+    /// Computes the exact 16-hex-character domain-separated SHA-256 network ID announced in mDNS TXT `net`,
+    /// matching `fleet_mdns::network_id`: `SHA256("superfluid fleet network v1\0" + token)[0..<8]`.
+    public static func networkID(for token: String) -> String? {
+        let trimmed = token.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        var hasher = SHA256()
+        hasher.update(data: Data("superfluid fleet network v1\0".utf8))
+        hasher.update(data: Data(trimmed.utf8))
+        let digest = Array(hasher.finalize())
+        return digest.prefix(8).map { String(format: "%02x", $0) }.joined()
+    }
+}
+
 // MARK: - CLI Argument Builder
 
 public enum CLIArgumentBuilder {
+    public static func buildLaunchArguments(for rawConfig: ServerConfig) -> [String] {
+        let config = rawConfig.normalized()
+        switch config.role {
+        case .standalone, .fleetHead:
+            return buildServeArguments(for: config)
+        case .nodeJoin:
+            return buildNodeJoinArguments(for: config)
+        }
+    }
+
+    public static func buildNodeJoinArguments(for rawConfig: ServerConfig) -> [String] {
+        let config = rawConfig.normalized()
+        var args: [String] = ["node", "join"]
+
+        if !config.joinHeadAddress.isEmpty {
+            let clean = config.joinHeadAddress
+                .replacingOccurrences(of: "http://", with: "")
+                .replacingOccurrences(of: "https://", with: "")
+                .trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+            if !clean.isEmpty {
+                args.append(clean)
+            }
+        }
+
+        let explicitModel = !config.followHeadModel && !config.model.isEmpty
+        if explicitModel {
+            args.append(contentsOf: ["--model", config.model])
+        }
+
+        if !config.nodeIdentity.isEmpty {
+            args.append(contentsOf: ["--identity", config.nodeIdentity])
+        }
+
+        args.append(contentsOf: ["--max-batch", String(max(1, config.maxBatch))])
+
+        if config.maxContext != "auto" && !config.maxContext.isEmpty {
+            args.append(contentsOf: ["--max-context", config.maxContext])
+        }
+
+        let effectiveRuntime: String = {
+            if config.runtime != .auto {
+                return config.runtime.rawValue
+            }
+            if explicitModel {
+                return SuperfluidCLI.inferRuntime(for: config.model)
+            }
+            return "basert"
+        }()
+        let isBaseRT = (effectiveRuntime == "basert")
+
+        if isBaseRT && config.kvBits != .auto {
+            args.append(contentsOf: ["--kv-bits", config.kvBits.rawValue])
+        }
+
+        if config.speculate != .auto {
+            if !isBaseRT && config.speculate == .mtpHead {
+                args.append(contentsOf: ["--speculate", SpeculateOption.promptLookup.rawValue])
+            } else {
+                args.append(contentsOf: ["--speculate", config.speculate.rawValue])
+            }
+        }
+
+        if config.runtime != .auto {
+            args.append(contentsOf: ["--runtime", config.runtime.rawValue])
+        }
+
+        if config.parkLossy {
+            args.append(isBaseRT ? "--park-lossy" : "--park")
+        } else if config.park {
+            args.append("--park")
+        }
+
+        if !config.extraFlags.isEmpty {
+            args.append(contentsOf: ProcessAdoptionParser.tokenizeShellCommand(config.extraFlags))
+        }
+
+        return args
+    }
+
     public static func buildServeArguments(for rawConfig: ServerConfig) -> [String] {
         let config = rawConfig.normalized()
         var args: [String] = ["serve"]
@@ -259,8 +409,31 @@ public enum CLIArgumentBuilder {
         if !config.model.isEmpty {
             args.append(config.model)
         }
-        if !config.modelDir.isEmpty {
+        if config.role == .standalone, !config.modelDir.isEmpty {
             args.append(contentsOf: ["--model-dir", config.modelDir])
+        }
+
+        args.append("--no-tui")
+        args.append(contentsOf: ["--http", config.httpAddress])
+
+        if config.role == .fleetHead {
+            args.append(contentsOf: ["--fleet-listen", config.fleetListenAddress])
+            if !config.fleetDialPeers.isEmpty {
+                args.append(contentsOf: ["--fleet", config.fleetDialPeers])
+            }
+            if config.fleetPolicy != .loadAware {
+                args.append(contentsOf: ["--fleet-policy", config.fleetPolicy.rawValue])
+            }
+            if config.fleetPoolHigh != 90 {
+                args.append(contentsOf: ["--fleet-pool-high", String(config.fleetPoolHigh)])
+            }
+            if !config.apiKeyFile.isEmpty {
+                args.append(contentsOf: ["--api-key-file", config.apiKeyFile])
+            }
+            if !config.extraFlags.isEmpty {
+                args.append(contentsOf: ProcessAdoptionParser.tokenizeShellCommand(config.extraFlags))
+            }
+            return args
         }
 
         let effectiveRuntime: String = {
@@ -274,8 +447,6 @@ public enum CLIArgumentBuilder {
         }()
         let isBaseRT = (effectiveRuntime == "basert")
 
-        args.append("--no-tui")
-        args.append(contentsOf: ["--http", config.httpAddress])
         args.append(contentsOf: ["--max-batch", String(max(1, config.maxBatch))])
 
         if config.maxContext != "auto" && !config.maxContext.isEmpty {
@@ -328,7 +499,7 @@ public enum CLIArgumentBuilder {
     }
 
     public static func shellPreview(executable: String = "superfluid", config: ServerConfig) -> String {
-        let args = buildServeArguments(for: config)
+        let args = buildLaunchArguments(for: config)
         let escaped = ([executable] + args).map(shellQuote)
         return escaped.joined(separator: " ")
     }
